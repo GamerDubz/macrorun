@@ -1,0 +1,24 @@
+{
+  "name": "macrorun",
+  "version": "1.1.0",
+  "description": "Run Excel VBA macros on this computer without Excel, and see what they change first.",
+  "author": {
+    "name": "GamerDubz"
+  },
+  "repository": "https://github.com/GamerDubz/macrorun",
+  "license": "MIT",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "MacroRun",
+    "shortDescription": "Runs Excel macros without Excel",
+    "longDescription": "Runs supported VBA macros on .xlsm workbooks, lists every cell, formula and sheet they change before anything is saved, and keeps them away from the network and other programs.",
+    "developerName": "GamerDubz",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/GamerDubz/macrorun"
+  }
+}

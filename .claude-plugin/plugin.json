@@ -1,0 +1,10 @@
+{
+  "name": "macrorun",
+  "version": "1.1.0",
+  "description": "Run Excel VBA macros on this computer without Excel, and see what they change first.",
+  "author": {
+    "name": "GamerDubz"
+  },
+  "repository": "https://github.com/GamerDubz/macrorun",
+  "license": "MIT"
+}

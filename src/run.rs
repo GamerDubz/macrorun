@@ -275,6 +275,8 @@ pub struct Vm {
     pub files: HashMap<i32, OpenFile>,
     /// The only folder that files may be read from and written to.
     pub dir: Option<std::path::PathBuf>,
+    /// What became of the files there.
+    pub disk: crate::files::Files,
     pub ui: excel::Ui,
     pub deep: (usize, u32, u32),
     steps: u64,
@@ -299,7 +301,7 @@ impl Vm {
     pub fn new(w: World, home: usize, prog: Program) -> Vm {
         let globals = prog.globals.iter().map(|d| Rc::new(RefCell::new(zero(d, &prog)))).collect();
         Vm {
-            w, prog: Rc::new(prog), globals, home, book: home, err: Default::default(), trace: None, out: vec![], live: false, notes: vec![], answers: Default::default(), files: HashMap::new(), dir: None, ui: Default::default(), deep: (0, 0, 0), steps: 0, limit: u64::MAX,
+            w, prog: Rc::new(prog), globals, home, book: home, err: Default::default(), trace: None, out: vec![], live: false, notes: vec![], answers: Default::default(), files: HashMap::new(), dir: None, disk: Default::default(), ui: Default::default(), deep: (0, 0, 0), steps: 0, limit: u64::MAX,
             #[cfg(not(target_arch = "wasm32"))]
             until: None,
             depth: 0, seed: 0x50000, clock: None, line: String::new(), events: 0,

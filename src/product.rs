@@ -14,6 +14,8 @@ cell/range operations, formatting, worksheet management, and table operations.
 Check reports parser diagnostics. The runtime can reject additional operations.
 The runtime does not start processes, call external COM servers, or use the network.
 Only the native CLI can opt into macro file operations with --files.
+Dry-run reports every cell, formula, format, name, sheet and file that a macro changes, and writes nothing.
+Files that a macro writes are stored together after it has finished, or not at all.
 Each run has an instruction limit. The browser runs VBA in a worker.
 ";
 
@@ -53,6 +55,9 @@ pub struct Outcome {
     pub log: Vec<String>,
     pub notes: Vec<String>,
     pub bytes: Vec<u8>,
+    /// What is different from the workbook that was opened, if that was asked for.
+    pub changes: Option<Json>,
+    files: crate::files::Files,
 }
 
 pub(crate) fn strings(values: impl IntoIterator<Item = String>) -> Json {
@@ -61,11 +66,18 @@ pub(crate) fn strings(values: impl IntoIterator<Item = String>) -> Json {
 
 impl Outcome {
     pub fn json(&self) -> Json {
-        Json::Map(vec![
+        let mut all = vec![
             ("value".into(), Json::Str(self.value.clone())),
             ("log".into(), strings(self.log.iter().cloned())),
             ("notes".into(), strings(self.notes.iter().cloned())),
-        ])
+        ];
+        all.extend(self.changes.clone().map(|c| ("changes".into(), c)));
+        Json::Map(all)
+    }
+
+    /// Stores the files that the macro wrote, and the workbook as a new file. Either all of them are stored or none.
+    pub fn commit(&mut self, output: Option<&std::path::Path>) -> Result<(), String> {
+        self.files.commit(output.map(|p| (p, &self.bytes[..])))
     }
 }
 
@@ -174,18 +186,37 @@ impl Workbook {
         ]))
     }
 
+    /// Runs a macro, and then stores the files that it wrote.
     pub fn run(
+        self,
+        name: &str,
+        arguments: &[String],
+        limits: Limits,
+        keep_macros: bool,
+    ) -> Result<Outcome, String> {
+        let mut outcome = self.rehearse(name, arguments, limits, keep_macros, None)?;
+        outcome.commit(None)?;
+        Ok(outcome)
+    }
+
+    /// Runs a macro and leaves everything on the disk as it is until `Outcome::commit`.
+    /// With `details` the outcome says what changed, with up to that many single cells of each sheet.
+    pub fn rehearse(
         mut self,
         name: &str,
         arguments: &[String],
         limits: Limits,
         keep_macros: bool,
+        details: Option<usize>,
     ) -> Result<Outcome, String> {
         let program = self.compile()?;
         if self.is_source && keep_macros {
             let modules = std::mem::take(&mut self.world.books[self.book].mods);
             check_project_encoding(&modules)?;
             self.world.set_modules(self.book, modules);
+        }
+        if details.is_some() {
+            self.world.before = Some(Box::new(crate::change::Before::new(&self.world, self.book)));
         }
         let mut vm = Vm::new(self.world, self.book, program);
         vm.limit = limits.steps;
@@ -235,11 +266,24 @@ impl Workbook {
                 .map_or_else(|_| value.type_name(), |text| text.to_string())
         };
         let bytes = vm.w.save(self.book, keep_macros);
+        let changes = vm.w.before.take().zip(details).map(|(b, n)| {
+            let mut report = b.report(&vm.w, n);
+            let files = vm.disk.changes().into_iter().map(|(what, path)| {
+                let inside = vm.dir.as_ref().and_then(|d| path.strip_prefix(d).ok()).unwrap_or(path);
+                Json::Map(vec![("action".into(), Json::Str(what.into())), ("path".into(), Json::Str(inside.display().to_string().replace('\\', "/")))])
+            }).collect::<Vec<_>>();
+            if let (Json::Map(all), false) = (&mut report, files.is_empty()) {
+                all.push(("files".into(), Json::List(files)));
+            }
+            report
+        });
         Ok(Outcome {
             value,
             log: vm.out,
             notes: vm.notes,
             bytes,
+            changes,
+            files: vm.disk,
         })
     }
 }
@@ -253,6 +297,12 @@ fn check_project_encoding(modules: &[Module]) -> Result<(), String> {
         {
             return Err(format!(
                 "{} includes characters outside Windows-1252. Run it as .bas and save the result as .xlsx.",
+                module.name,
+            ));
+        }
+        if !crate::ole::packs(module) {
+            return Err(format!(
+                "{} holds long random text, such as encoded data, that Excel cannot load from a packed workbook. Run it as .bas and save the result as .xlsx.",
                 module.name,
             ));
         }

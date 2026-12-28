@@ -51,8 +51,23 @@
   button:active, .button:active { box-shadow: inset 0 0 0 2px var(--border); }
   button:disabled { cursor: default; background: var(--disabled); color: var(--disabled-text); border-color: var(--border); }
   #status { min-height: 1.55em; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: .75rem; }
+  #log:empty { display: none; }
+  #results #download { margin-top: .75rem; }
   #log { white-space: pre-wrap; overflow-wrap: anywhere; margin-block: .75rem; }
   #diagnostics { margin-block: .75rem; padding-left: 1.4rem; overflow-wrap: anywhere; }
+  #changes { margin-top: 1.5rem; }
+  #changes h3 { font-size: 1rem; margin: 1.25rem 0 .5rem; overflow-wrap: anywhere; }
+  #changes ul { margin: .5rem 0 0; padding-left: 1.25rem; overflow-wrap: anywhere; }
+  .cells { max-height: 26rem; overflow-y: auto; border: 1px solid var(--border); border-radius: .4rem; }
+  .cells:focus-visible { outline-offset: 0; }
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: .9375rem; }
+  th, td { padding: .4rem .65rem; text-align: left; vertical-align: top; overflow-wrap: anywhere; border-bottom: 1px solid var(--border); }
+  tr:last-child td { border-bottom: 0; }
+  th { position: sticky; top: 0; background: var(--background); font-weight: 650; }
+  th:first-child { width: 5.5rem; }
+  td:first-child { font-variant-numeric: tabular-nums; }
+  td small { display: block; color: var(--muted); font-size: .875rem; }
+  .none { color: var(--muted); }
   .skip { position: fixed; inset: .75rem auto auto .75rem; transform: translateY(-180%); }
   .skip:focus { transform: none; }
 </style>
@@ -94,6 +109,7 @@
     <h2 id="results-title">Result</h2>
     <pre id="log"></pre>
     <a class="button" id="download">Download workbook</a>
+    <div id="changes"></div>
   </section>
 </main>
 <script>
@@ -122,6 +138,80 @@
     if (downloadUrl) URL.revokeObjectURL(downloadUrl);
     downloadUrl = undefined;
     download.removeAttribute("href");
+  }
+
+  const make = (tag, text, ...children) => {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    node.append(...children);
+    return node;
+  };
+  const count = (n, one, many = `${one}s`) => `${n.toLocaleString("en")} ${n === 1 ? one : many}`;
+  const show = (value) => value === null || value === undefined ? "empty" : typeof value === "boolean" ? String(value).toUpperCase() : String(value);
+
+  function side(value, formula) {
+    const cell = make("td", formula ?? show(value));
+    if (formula) cell.append(make("small", show(value)));
+    else if (value === null || value === undefined) cell.className = "none";
+    return cell;
+  }
+
+  // What the macro changed, sheet by sheet.
+  function showChanges(changes) {
+    const box = $("changes");
+    box.replaceChildren(make("h2", "What changed"));
+    if (!changes?.any) {
+      box.append(make("p", "The macro changed nothing in the workbook."));
+      return;
+    }
+    box.append(make("p", [
+      count(changes.cells, "cell") + " changed",
+      changes.formulas && count(changes.formulas, "new or changed formula"),
+      changes.recalculated && count(changes.recalculated, "result") + " recalculated",
+      changes.formatted && count(changes.formatted, "cell") + " formatted",
+    ].filter(Boolean).join(", ") + "."));
+    const general = [
+      ...(changes.sheets_added ?? []).map((name) => `Added sheet ${name}`),
+      ...(changes.sheets_deleted ?? []).map((name) => `Deleted sheet ${name}`),
+      ...(changes.sheets_renamed ?? []).map(({ was, now }) => `Renamed sheet ${was} to ${now}`),
+      ...(changes.sheet_order ? [`Sheet order: ${changes.sheet_order.join(", ")}`] : []),
+      ...(changes.names ?? []).map(({ name, was, now }) => `Name ${name}: ${was ?? "none"} → ${now ?? "none"}`),
+    ];
+    if (general.length) box.append(make("ul", undefined, ...general.map((text) => make("li", text))));
+    for (const sheet of changes.sheets) {
+      box.append(make("h3", sheet.sheet));
+      const rows = [
+        ...(sheet.cells ?? []),
+        ...(sheet.results ?? []).map((cell) => ({ ...cell, formula_was: cell.formula })),
+      ];
+      if (rows.length) {
+        const body = make("tbody", undefined, ...rows.map((cell) => make("tr", undefined,
+          make("td", cell.cell), side(cell.was, cell.formula_was), side(cell.now, cell.formula))));
+        const head = make("thead", undefined, make("tr", undefined, ...["Cell", "Before", "After"].map((text) => {
+          const cell = make("th", text);
+          cell.scope = "col";
+          return cell;
+        })));
+        const frame = make("div", undefined, make("table", undefined, head, body));
+        frame.className = "cells";
+        frame.tabIndex = 0;
+        frame.setAttribute("role", "region");
+        frame.setAttribute("aria-label", `Changed cells in ${sheet.sheet}`);
+        box.append(frame);
+      }
+      const list = (ranges) => ranges.join(", ");
+      const notes = [
+        ...(sheet.not_listed ? [`${count(sheet.not_listed, "more cell")} in ${list([...(sheet.changed ?? []), ...(sheet.recalculated ?? [])])}`] : []),
+        ...(sheet.moved ?? []).map(({ action, range, lost }) => `${action === "insert" ? "Inserted" : "Deleted"} ${range}${lost?.length ? ` with ${count(lost.length, "filled cell")}` : ""}`),
+        ...(sheet.visibility ? [`Now ${sheet.visibility}`] : []),
+        ...(sheet.merged ? [`Merged ${list(sheet.merged)}`] : []),
+        ...(sheet.unmerged ? [`Unmerged ${list(sheet.unmerged)}`] : []),
+        ...(sheet.formats ?? []).map(({ ranges, ...looks }) => `Format of ${list(ranges)}: ${Object.entries(looks).map(([name, [was, now]]) => `${name.replaceAll("_", " ")} ${show(was)} → ${show(now)}`).join(", ")}`),
+        ...(sheet.tables ? [`Tables: ${list(sheet.tables.was) || "none"} → ${list(sheet.tables.now) || "none"}`] : []),
+        ...(sheet.settings ? [`Settings: ${list(sheet.settings)}`] : []),
+      ];
+      if (notes.length) box.append(make("ul", undefined, ...notes.map((text) => make("li", text))));
+    }
   }
 
   function request(procedure) {
@@ -163,6 +253,7 @@
         }));
         download.href = downloadUrl;
         download.download = `${file.name.replace(/\.[^.]+$/, "")}-result.xlsx`;
+        showChanges(report.changes);
         results.hidden = false;
         status.textContent = "Macro finished.";
       }
@@ -172,7 +263,7 @@
     status.textContent = procedure === undefined ? "Reading macros…" : "Running macro…";
     busy(true);
     active.postMessage({
-      file, name: file.name, macro: procedure,
+      file, name: file.name, macro: procedure, details: 200,
       arguments: lines("arguments"), answers: lines("answers"),
     });
   }

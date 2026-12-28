@@ -1,7 +1,9 @@
 //! Runs the macros of Excel workbooks without Excel.
 pub mod book;
 pub mod calc;
+pub mod change;
 pub mod excel;
+pub mod files;
 pub mod format;
 pub mod json;
 mod names;

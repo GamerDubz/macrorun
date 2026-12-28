@@ -1,0 +1,14 @@
+{
+  "name": "macrorun",
+  "description": "Run Excel VBA macros on this computer without Excel, and see what they change first.",
+  "owner": {
+    "name": "GamerDubz"
+  },
+  "plugins": [
+    {
+      "name": "macrorun",
+      "source": "./",
+      "description": "Run Excel VBA macros on this computer without Excel, and see what they change first."
+    }
+  ]
+}

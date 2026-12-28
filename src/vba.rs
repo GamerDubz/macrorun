@@ -561,7 +561,7 @@ pub fn call(vm: &mut Vm, f: Func, name: &str, a: Vec<Val>) -> Res<Val> {
             let folders = or(1, 0)? & 16 != 0;
             let p = if p.is_empty() { "*".to_string() } else { p }.replace("*.*", "*");
             let d = place(vm, if d.is_empty() { "." } else { &d })?;
-            let mut l: Vec<String> = std::fs::read_dir(d).map_or(vec![], |r| r.flatten().filter(|e| folders || e.path().is_file()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| like(n, &p, true)).collect());
+            let mut l: Vec<String> = vm.disk.list(&d).iter().filter(|e| folders || vm.disk.is_file(e)).filter_map(|e| Some(e.file_name()?.to_string_lossy().into_owned())).filter(|n| like(n, &p, true)).collect();
             l.sort_by_key(|n| n.to_lowercase());
             vm.ui.listing = l.into();
             vm.ui.listing.pop_front().unwrap_or_default().into()
@@ -571,15 +571,15 @@ pub fn call(vm: &mut Vm, f: Func, name: &str, a: Vec<Val>) -> Res<Val> {
             if t(0)?.contains(['*', '?']) {
                 return say(5, "Kill takes one file at a time here");
             }
-            std::fs::remove_file(p).or_else(io)?;
+            vm.disk.remove(&p).or_else(io)?;
             Val::Empty
         }
-        Func::mkdir => { let p = place(vm, &t(0)?)?; std::fs::create_dir(p).or_else(io)?; Val::Empty }
-        Func::rmdir => { let p = place(vm, &t(0)?)?; std::fs::remove_dir(p).or_else(io)?; Val::Empty }
-        Func::filecopy => { let (x, y) = (place(vm, &t(0)?)?, place(vm, &t(1)?)?); std::fs::copy(x, y).or_else(io)?; Val::Empty }
-        Func::name_as => { let (x, y) = (place(vm, &t(0)?)?, place(vm, &t(1)?)?); if y.exists() { return fail(58) } std::fs::rename(x, y).or_else(io)?; Val::Empty }
-        Func::filelen => Val::Long(std::fs::metadata(place(vm, &t(0)?)?).or_else(io)?.len() as i32),
-        Func::getattr => Val::Int(if std::fs::metadata(place(vm, &t(0)?)?).or_else(io)?.is_dir() { 16 } else { 32 }),
+        Func::mkdir => { let p = place(vm, &t(0)?)?; vm.disk.make_dir(&p).or_else(io)?; Val::Empty }
+        Func::rmdir => { let p = place(vm, &t(0)?)?; vm.disk.remove_dir(&p).or_else(io)?; Val::Empty }
+        Func::filecopy => { let (x, y) = (place(vm, &t(0)?)?, place(vm, &t(1)?)?); vm.disk.copy(&x, &y).or_else(io)?; Val::Empty }
+        Func::name_as => { let (x, y) = (place(vm, &t(0)?)?, place(vm, &t(1)?)?); if vm.disk.exists(&y) { return fail(58) } vm.disk.rename(&x, &y).or_else(io)?; Val::Empty }
+        Func::filelen => Val::Long(vm.disk.len(&place(vm, &t(0)?)?).or_else(io)? as i32),
+        Func::getattr => { let p = place(vm, &t(0)?)?; Val::Int(if vm.disk.is_dir(&p) { 16 } else if vm.disk.is_file(&p) { 32 } else { return fail(53) }) },
         _ => return say(445, format!("{name} is not supported")),
     })
 }
@@ -599,10 +599,22 @@ pub fn place(vm: &Vm, p: &str) -> Res<PathBuf> {
     let Some(d) = &vm.dir else { return say(70, "files are off limits: allow a folder with --files FOLDER") };
     let p = if cfg!(windows) { p.to_string() } else { p.replace('\\', "/") };
     let full = d.join(p);
-    // The file itself may not be there yet, its folder must.
+    // The file itself may not be there yet, its folder must, if only because the macro made it.
     let real = full.canonicalize().or_else(|_| {
-        let name = full.file_name().ok_or(std::io::ErrorKind::NotFound)?;
-        full.parent().ok_or(std::io::ErrorKind::NotFound)?.canonicalize().map(|p| p.join(name))
+        let Ok(inside) = full.strip_prefix(d) else {
+            let name = full.file_name().ok_or(std::io::ErrorKind::NotFound)?;
+            return full.parent().ok_or(std::io::ErrorKind::NotFound)?.canonicalize().map(|p| p.join(name));
+        };
+        let mut real = d.clone();
+        for part in inside.components() {
+            match part {
+                std::path::Component::ParentDir => drop(real.pop()),
+                std::path::Component::Normal(n) => real = real.join(n).canonicalize().unwrap_or_else(|_| real.join(n)),
+                std::path::Component::CurDir => {}
+                _ => return Err(std::io::ErrorKind::NotFound.into()),
+            }
+        }
+        if real.starts_with(d) && !real.parent().is_some_and(|p| vm.disk.is_dir(p)) { Err(std::io::ErrorKind::NotFound.into()) } else { Ok(real) }
     });
     let real = real.or_else(|_| fail(76))?;
     // Colons after the drive open hidden streams.
@@ -621,11 +633,11 @@ pub fn open(vm: &mut Vm, path: &str, mode: char, id: i32) -> Res<()> {
     let p = place(vm, path)?;
     let buf = match mode {
         'w' => {
-            std::fs::write(&p, []).or_else(io)?;
+            vm.disk.write(&p, &[]).or_else(io)?;
             vec![]
         }
-        'a' if !p.exists() => vec![],
-        _ => std::fs::read(&p).or_else(io)?,
+        'a' if !vm.disk.exists(&p) => vec![],
+        _ => vm.disk.read(&p).or_else(io)?,
     };
     vm.files.insert(id, OpenFile { mode, path: p, buf, at: 0 });
     Ok(())
@@ -634,7 +646,7 @@ pub fn close(vm: &mut Vm, id: i32) -> Res<()> {
     if let Some(f) = vm.files.remove(&id)
         && f.mode != 'r'
     {
-        std::fs::write(&f.path, &f.buf).or_else(io)?;
+        vm.disk.write(&f.path, &f.buf).or_else(io)?;
     }
     Ok(())
 }
@@ -765,16 +777,16 @@ pub fn fso(vm: &mut Vm, n: N, a: &Args) -> Res<Val> {
     Ok(match n {
         N::createtextfile => start('w', &t(0)?)?,
         N::opentextfile => start(match a.long(1, "iomode", 1)? { 2 => 'w', 8 => 'a', _ => 'r' }, &t(0)?)?,
-        N::fileexists => place(vm, &t(0)?).is_ok_and(|p| p.is_file()).into(),
-        N::folderexists => place(vm, &t(0)?).is_ok_and(|p| p.is_dir()).into(),
+        N::fileexists => place(vm, &t(0)?).is_ok_and(|p| vm.disk.is_file(&p)).into(),
+        N::folderexists => place(vm, &t(0)?).is_ok_and(|p| vm.disk.is_dir(&p)).into(),
         N::getfilename => file(&t(0)?).into(),
         N::getextensionname => file(&t(0)?).rsplit_once('.').map_or("", |x| x.1).into(),
         N::getbasename => { let f = file(&t(0)?); f.rsplit_once('.').map_or(&f[..], |x| x.0).into() }
         N::getparentfoldername => t(0)?.trim_end_matches('\\').rsplit_once('\\').map_or("", |x| x.0).into(),
         N::buildpath => format!("{}\\{}", t(0)?.trim_end_matches('\\'), t(1)?).into(),
-        N::deletefile => { let p = place(vm, &t(0)?)?; std::fs::remove_file(p).or_else(io)?; Val::Empty }
-        N::createfolder => { let p = place(vm, &t(0)?)?; std::fs::create_dir(p).or_else(io)?; Val::Empty }
-        N::copyfile => { let (x, y) = (place(vm, &t(0)?)?, place(vm, &t(1)?)?); std::fs::copy(x, y).or_else(io)?; Val::Empty }
+        N::deletefile => { let p = place(vm, &t(0)?)?; vm.disk.remove(&p).or_else(io)?; Val::Empty }
+        N::createfolder => { let p = place(vm, &t(0)?)?; vm.disk.make_dir(&p).or_else(io)?; Val::Empty }
+        N::copyfile => { let (x, y) = (place(vm, &t(0)?)?, place(vm, &t(1)?)?); vm.disk.copy(&x, &y).or_else(io)?; Val::Empty }
         _ => return fail(438),
     })
 }

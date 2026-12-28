@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "macrorun": {
+      "command": "macrorun",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

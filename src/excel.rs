@@ -448,10 +448,30 @@ fn formula_number_format(world: &World, formula: &Fx) -> Option<Rc<str>> {
         }
         Fx::Call(F::today | F::date, _, _) => Some("m/d/yyyy".into()),
         Fx::Call(F::now, _, _) => Some("m/d/yyyy h:mm".into()),
+        Fx::Call(F::time, _, _) => Some("h:mm AM/PM".into()),
+        Fx::Call(F::pmt | F::pv | F::fv | F::ipmt | F::ppmt | F::sln | F::npv, _, _) => Some("$#,##0.00_);[Red]($#,##0.00)".into()),
+        Fx::Call(F::rate | F::irr, _, _) => Some("0%".into()),
+        Fx::Call(F::round, _, args) if matches!(args.first(), Some(Fx::Call(..))) => formula_number_format(world, &args[0]),
         _ => None,
     }
 }
 
+/// Has it R[1] or C[-1] outside quotes? Tables are never named R or C.
+fn relative_r1c1(t: &str) -> bool {
+    let b = t.as_bytes();
+    let mut quote = 0;
+    (0..b.len()).any(|i| {
+        if quote != 0 {
+            quote = if b[i] == quote { 0 } else { quote };
+        } else if matches!(b[i], b'"' | b'\'') {
+            quote = b[i];
+        } else if b[i] == b'[' && i > 0 && matches!(b[i - 1], b'R' | b'r' | b'C' | b'c') && b.get(i + 1).is_some_and(|x| x.is_ascii_digit() || *x == b'-') {
+            let from = b[..i - 1].iter().rposition(|x| !x.is_ascii_alphanumeric() && *x != b'_').map_or(0, |p| p + 1);
+            return b[from..i - 1].iter().enumerate().all(|(k, x)| if k == 0 { matches!(x, b'R' | b'r') } else { x.is_ascii_digit() });
+        }
+        false
+    })
+}
 fn enter(vm: &mut Vm, s: usize, r: u32, c: u32, v: Val, how: How) -> Res<()> {
     let book = vm.w.sheets[s].book;
     let date1904 = vm.w.books[book].date1904;
@@ -466,8 +486,14 @@ fn enter(vm: &mut Vm, s: usize, r: u32, c: u32, v: Val, how: How) -> Res<()> {
             if *code == *"@" && !(t.starts_with('=') && how == How::R1c1) {
                 (if t.is_empty() { Val::Empty } else { Val::Str(t) }, None)
             } else if t.starts_with('=') && t.len() > 1 {
-                let x = if how == How::R1c1 { from_r1c1(&t[1..], r, c)? } else { t[1..].to_string() };
-                let Some(parsed) = calc::parse(&x, &vm.w, book, s) else {
+                let mut x = if how == How::R1c1 { from_r1c1(&t[1..], r, c)? } else { t[1..].to_string() };
+                let mut parsed = calc::parse(&x, &vm.w, book, s).filter(|_| how == How::R1c1 || !relative_r1c1(&x));
+                // Excel takes =RC[-1] here too.
+                if parsed.is_none() && how != How::R1c1 && relative_r1c1(&x) {
+                    x = from_r1c1(&x, r, c)?;
+                    parsed = calc::parse(&x, &vm.w, book, s);
+                }
+                let Some(parsed) = parsed else {
                     return bad(&format!("Application-defined or object-defined error: ={x} is not a formula"));
                 };
                 f = Some(Formula::new(&x));
@@ -490,7 +516,9 @@ fn enter(vm: &mut Vm, s: usize, r: u32, c: u32, v: Val, how: How) -> Res<()> {
             let code = if n.fract() == 0.0 { "m/d/yyyy" } else if n.abs() < 1.0 { "h:mm:ss AM/PM" } else { "m/d/yyyy h:mm" };
             (Val::Double(worksheet_date(n, date1904)), Some(code.into()))
         }
-        Val::Money(n) => (Val::Double(n as f64 / 1e4), (how != How::Plain).then(|| "$#,##0.00_);[Red]($#,##0.00)".into())),
+        // Excel keeps only whole cents of it, except with Value2.
+        Val::Money(n) if how != How::Plain => (Val::Double(((n.unsigned_abs() + 50) / 100) as f64 * n.signum() as f64 / 100.0), Some("$#,##0.00_);($#,##0.00)".into())),
+        Val::Money(n) => (Val::Double(n as f64 / 1e4), None),
         Val::Err(e) if !(2000..=2050).contains(&e) => (Val::Double(e as f64), None),
         v @ (Val::Double(_) | Val::Bool(_) | Val::Err(_) | Val::Empty) => (v, None),
         Val::Missing | Val::Null => (Val::Empty, None),
@@ -1307,7 +1335,7 @@ fn drop_sheet(vm: &mut Vm, s: usize) {
     vm.w.sheets[s].gone = true;
     vm.w.books[b].sheets.retain(|x| *x != s);
     vm.w.books[b].dirty = true;
-    vm.w.each_formula(b, |t, _| if t.contains('!') { map_refs(t, |r| if r.sheet().is_some_and(|n| n.to_lowercase() == name) { None } else { Some(r.text()) }).replace(&format!("{}!#REF!", quoted(&name)), "#REF!") } else { t.into() });
+    vm.w.each_formula(b, |t, _| if t.contains('!') { map_refs(t, |r| if r.sheet().is_some_and(|n| n.to_lowercase() == name) { Some("#REF!".into()) } else { Some(r.text()) }) } else { t.into() });
     let w = &mut vm.w;
     if w.books[b].active == s {
         let l = &w.books[b].sheets;
@@ -1462,7 +1490,7 @@ pub fn get(vm: &mut Vm, o: &Obj, n: &Name, a: Args) -> Res<Val> {
                     vm.book = b;
                     return obj(Obj::Book(b));
                 }
-                let bytes = std::fs::read(&real).map_err(|_| crate::value::Fault(Box::new((1004, format!("Sorry, we couldn't find {p}. Is it possible it was moved, renamed or deleted?")))))?;
+                let bytes = vm.disk.read(&real).map_err(|_| crate::value::Fault(Box::new((1004, format!("Sorry, we couldn't find {p}. Is it possible it was moved, renamed or deleted?")))))?;
                 let b = open(vm, &bytes, &name)?;
                 vm.ui.paths.insert(b, vba::shown(&real));
                 vm.book = b;
@@ -2136,7 +2164,7 @@ fn own(vm: &mut Vm, code: Option<String>, o: &Obj, n: &Name, a: Args) -> Res<Val
 fn store(vm: &mut Vm, b: usize, p: &str) -> Res<()> {
     let real = vba::place(vm, p)?;
     let bytes = save_as(vm, b, &real.to_string_lossy());
-    std::fs::write(real, bytes).or_else(vba::io)
+    vm.disk.write(&real, &bytes).or_else(vba::io)
 }
 
 fn sheet_get(vm: &mut Vm, s: usize, n: &Name, a: Args) -> Res<Val> {

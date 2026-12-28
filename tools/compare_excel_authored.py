@@ -1,5 +1,6 @@
 """Compare the frozen Excel-authored fixtures in Excel and Macrorun."""
 
+import re
 import argparse
 import hashlib
 import json
@@ -74,7 +75,7 @@ def describe(workbook, addresses):
         cell = lookup[name].Range(address)
         owner = cell.MergeArea
         properties[name, address] = {
-            "formula": cell.Formula2 if cell.HasFormula else None,
+            "formula": re.sub(r"#REF![$A-Z0-9:]+", "#REF!", cell.Formula2) if cell.HasFormula else None,
             "number_format": cell.NumberFormat,
             "bold": cell.Font.Bold,
             "italic": cell.Font.Italic,

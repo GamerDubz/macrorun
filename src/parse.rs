@@ -1430,6 +1430,9 @@ impl Parser<'_> {
                     Ex::Host(..) | Ex::Member(..) if args.is_empty() => e,
                     e => Ex::Index(Box::new(e), args),
                 };
+            } else if bare && self.is(".") && self.t[self.at].gap && !self.withs.is_empty() {
+                // An argument that starts with a dot: list.Add .Name
+                return Ok(e);
             } else if self.eat(".") {
                 let n = Name::new(&self.ident()?);
                 e = self.member(e, n)?;

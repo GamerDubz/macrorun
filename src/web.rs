@@ -60,7 +60,8 @@ fn request_result(bytes: &[u8], request: &[u8]) -> Result<(Json, Vec<u8>), Strin
         .filter_map(Json::str)
         .map(String::from)
         .collect::<Vec<_>>();
-    let result = workbook.run(procedure, &args, limits, false)?;
+    let details = params.get("details").num().map(|n| n as usize);
+    let result = workbook.rehearse(procedure, &args, limits, false, details)?;
     Ok((result.json(), result.bytes))
 }
 

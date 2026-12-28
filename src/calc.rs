@@ -175,6 +175,10 @@ impl P<'_> {
         }
         if c == b'#' {
             let e = [NULL, DIV0, VALUE, REF, NAME, NUM, NA].into_iter().find(|n| r.starts_with(err_text(*n)))?;
+            // #REF!A1 pointed at a sheet that is gone.
+            if e == REF && let Some((_, n)) = crate::book::lex_ref(&r[5..]) {
+                self.i += n;
+            }
             self.i += err_text(e).len();
             return Some(Val::Err(e));
         }
@@ -425,12 +429,39 @@ fn value(vm: &mut Vm, s: usize, r: u32, c: u32, deep: u32) -> R<Val> {
     let book = vm.w.sheets[s].book;
     let fx = f.fx.get_or_init(|| parse(&f.text, &vm.w, book, s).map(Rc::new)).clone();
     let was = f.seen.replace(u64::MAX);
-    let mut at = At { book, sheet: s, r, c, arr: f.array.is_some(), deep: deep + 1, lets: vec![] };
+    let block = f.array.filter(|a| a.size() > 1 && a.has(r, c));
+    let start = block.map_or((r, c), |a| (a.r0, a.c0));
+    let mut at = At { book, sheet: s, r: start.0, c: start.1, arr: f.array.is_some(), deep: deep + 1, lets: vec![] };
+    let mut grid = Ok(None);
     let got = match &fx {
-        Some(fx) => eval(vm, &mut at, fx).and_then(|x| single(vm, &at, &x)),
+        Some(fx) => eval(vm, &mut at, fx).and_then(|x| {
+            if let Some(a) = block {
+                grid = spread(vm, &at, &x, &a).map(Some);
+                if let Err(e) = grid { return Err(e) }
+            }
+            single(vm, &at, &x)
+        }),
         None => Err(UNKNOWN),
     };
+    if let (Some(a), Err(e)) = (block, &got)
+        && *e > 0 && matches!(grid, Ok(None))
+    {
+        // One error is in all of them.
+        grid = Ok(Some(vec![Val::Err(*e); a.size() as usize]));
+    }
     f.seen.set(vm.w.version);
+    // An array formula fills its block at once.
+    if let (Some(a), Ok(Some(values))) = (block, &grid) {
+        for (i, v) in values.iter().enumerate() {
+            let (i, w) = (i as u32, a.cols());
+            let (r, c) = (a.r0 + i / w, a.c0 + i % w);
+            if vm.w.sheets[s].cell(r, c).f.as_ref().is_some_and(|x| Rc::ptr_eq(x, &f)) {
+                vm.w.sheets[s].at(r, c).v = v.clone();
+            }
+        }
+        f.seen.set(vm.w.version);
+        return Ok(vm.w.sheets[s].cell(r, c).v.clone());
+    }
     let v = match got {
         Err(DEEP) => {
             f.seen.set(was.min(vm.w.version - 1));
@@ -526,6 +557,21 @@ fn pick<'a>(w: &'a World, x: &'a X, r: usize, c: usize) -> &'a Val {
     }
 }
 /// One value out of a block: the one beside or above the formula.
+/// The values of an array formula for its block. One row, column or value goes on for all of it.
+fn spread(vm: &mut Vm, at: &At, x: &X, a: &Area) -> R<Vec<Val>> {
+    if let R(s, from) = x {
+        fresh(vm, *s, from, at.deep)?;
+    }
+    let (rows, cols) = dims(x);
+    let mut o = Vec::with_capacity(a.size() as usize);
+    for r in 0..a.rows() as usize {
+        for c in 0..a.cols() as usize {
+            let (r, c) = (if rows == 1 { 0 } else { r }, if cols == 1 { 0 } else { c });
+            o.push(if r >= rows || c >= cols { Val::Err(NA) } else { match pick(&vm.w, x, r, c) { Val::Empty | Val::Missing => Val::Double(0.0), v => plain(v).map_or_else(|| v.clone(), Val::Double) } });
+        }
+    }
+    Ok(o)
+}
 fn single(vm: &mut Vm, at: &At, x: &X) -> R<Val> {
     match x {
         V(Val::Err(e)) => Err(*e),

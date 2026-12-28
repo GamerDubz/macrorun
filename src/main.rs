@@ -2,12 +2,12 @@ use macrorun::http::Reply;
 use macrorun::json::Json;
 use macrorun::mcp::Content;
 use macrorun::{Limits, SPEC, Workbook, WorkbookInput, source_module};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const HELP: &str = "Usage:
   macrorun [--code] INPUT MACRO [ARG ...] [-o OUTPUT] [--json]
            [--answer TEXT] [--steps N] [--files FOLDER]
+           [--dry-run | --changes] [--details N]
   macrorun list INPUT
   macrorun check INPUT
   macrorun pack SOURCE.bas [SOURCE.bas ...] -o OUTPUT.xlsm
@@ -17,12 +17,15 @@ const HELP: &str = "Usage:
 
 INPUT is an .xlsm workbook or .bas source. Pack creates a new .xlsm.
 Use -o to save a new .xlsx, or .xlsm to preserve the input's VBA.
+--dry-run lists every cell, formula, format, name, sheet and file that the macro
+changes, and writes nothing. --changes lists them too, and saves as usual.
+--details sets how many single cells it lists for each sheet, normally 100.
 Arguments after -- are passed to the macro as strings even if they start with --.
 ";
 
 const TOOLS: &str = r#"[
   {"name":"inspect","description":"List macros and parser diagnostics for a workbook or BAS file in the current workspace.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},
-  {"name":"run","description":"Run a named macro with file access disabled. Optionally save to a new .xlsx file in the current workspace.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"macro":{"type":"string"},"arguments":{"type":"array","items":{"type":"string"}},"output":{"type":"string"}},"required":["path","macro"]}},
+  {"name":"run","description":"Run a named macro with file access disabled. Optionally save to a new .xlsx file in the current workspace. With dry_run it saves nothing and returns every cell, formula, format, name and sheet that the macro changes.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"macro":{"type":"string"},"arguments":{"type":"array","items":{"type":"string"}},"output":{"type":"string"},"dry_run":{"type":"boolean"},"details":{"type":"integer","description":"How many single cells of each sheet a dry run lists; 50 if left out. The changed ranges are always complete."}},"required":["path","macro"]}},
   {"name":"spec","description":"Read the supported operations and limits.","inputSchema":{"type":"object","properties":{}}}
 ]"#;
 
@@ -97,22 +100,6 @@ fn read_workbook(path: &Path) -> Result<Workbook, String> {
     })
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| {
-            format!(
-                "Cannot create {}: {e}. Choose a new filename.",
-                path.display()
-            )
-        })?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|e| format!("Could not finish writing {}: {e}", path.display()))
-}
-
 fn extension(path: &Path, expected: &str) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -138,7 +125,7 @@ fn pack(args: &[&str]) -> Result<(), String> {
             bytes: &read(path)?,
         })?);
     }
-    write_new(output, &Workbook::pack(modules)?)
+    macrorun::files::Files::default().commit(Some((output, &Workbook::pack(modules)?)))
 }
 
 fn run(args: &[&str]) -> Result<(), String> {
@@ -149,6 +136,7 @@ fn run(args: &[&str]) -> Result<(), String> {
     let mut limits = Limits::default();
     let mut output = None;
     let mut json = false;
+    let (mut dry, mut changes, mut details) = (false, false, 100);
     let mut rest = rest.iter().copied();
     while let Some(arg) = rest.next() {
         match arg {
@@ -173,6 +161,14 @@ fn run(args: &[&str]) -> Result<(), String> {
                 ))
             }
             "--json" => json = true,
+            "--dry-run" => dry = true,
+            "--changes" => changes = true,
+            "--details" => {
+                details = rest
+                    .next()
+                    .and_then(|value| value.parse().ok())
+                    .ok_or("Enter how many cells to list.")?;
+            }
             "--" => {
                 params.extend(rest.map(String::from));
                 break;
@@ -180,6 +176,9 @@ fn run(args: &[&str]) -> Result<(), String> {
             _ if arg.starts_with("--") => return Err(format!("Unknown option {arg}.")),
             _ => params.push(arg.into()),
         }
+    }
+    if dry && output.is_some() {
+        return Err("A dry run saves nothing. Leave out -o, or use --changes to save and list the changes.".into());
     }
     let mut keep = false;
     if let Some(output) = &output {
@@ -196,24 +195,44 @@ fn run(args: &[&str]) -> Result<(), String> {
     }
     let path = PathBuf::from(path);
     let name = name.to_string();
-    let result = worker(move || read_workbook(&path)?.run(&name, &params, limits, keep))?;
-    if let Some(output) = output {
-        write_new(&output, &result.bytes)?;
-    }
+    let details = (dry || changes).then_some(details);
+    let report = worker(move || {
+        let mut result = read_workbook(&path)?.rehearse(&name, &params, limits, keep, details)?;
+        if !dry {
+            result.commit(output.as_deref())?;
+        }
+        Ok(Report::from(result))
+    })?;
     if json {
-        println!("{}", result.json());
+        println!("{}", report.json);
     } else {
-        for line in result.log {
+        for line in report.log {
             println!("{line}");
         }
-        if !result.value.is_empty() {
-            println!("{}", result.value);
+        if !report.value.is_empty() {
+            println!("{}", report.value);
         }
-        for note in result.notes {
+        print!("{}", report.changes);
+        for note in report.notes {
             eprintln!("{note}");
         }
     }
     Ok(())
+}
+
+/// What is left of an outcome outside its thread.
+struct Report {
+    json: Json,
+    value: String,
+    log: Vec<String>,
+    notes: Vec<String>,
+    changes: String,
+}
+impl From<macrorun::Outcome> for Report {
+    fn from(o: macrorun::Outcome) -> Report {
+        let changes = o.changes.as_ref().map_or_else(String::new, macrorun::change::text);
+        Report { json: o.json(), value: o.value, log: o.log, notes: o.notes, changes }
+    }
 }
 
 fn worker<T: Send + 'static>(
@@ -288,12 +307,20 @@ fn mcp_call(root: &Path, name: &str, args: &Json) -> Result<Vec<Content>, String
     {
         return Err("Choose a new .xlsx output file.".into());
     }
-    let result =
-        worker(move || read_workbook(&path)?.run(&name, &params, Limits::default(), false))?;
-    if let Some(path) = output {
-        write_new(&path, &result.bytes)?;
+    let dry = args.get("dry_run") == &Json::Bool(true);
+    if dry && output.is_some() {
+        return Err("A dry run saves nothing. Leave out the output.".into());
     }
-    Ok(vec![Content::Text(result.json().to_string())])
+    let details = dry.then(|| args.get("details").num().map_or(50, |n| n as usize));
+    let report = worker(move || {
+        let mut result =
+            read_workbook(&path)?.rehearse(&name, &params, Limits::default(), false, details)?;
+        if !dry {
+            result.commit(output.as_deref())?;
+        }
+        Ok(result.json())
+    })?;
+    Ok(vec![Content::Text(report.to_string())])
 }
 
 fn serve(method: &str, path: &str, _: &[u8]) -> Reply {

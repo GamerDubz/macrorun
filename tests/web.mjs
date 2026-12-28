@@ -1,7 +1,7 @@
 // Compare the native CLI and WASM on the same Excel-authored fixtures.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmdirSync, unlinkSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,8 +14,8 @@ const wasm = readFileSync(new URL("../web/macrorun.wasm", import.meta.url));
 const { instance: { exports: runtime } } = await WebAssembly.instantiate(wasm);
 const encoder = new TextEncoder();
 
-function runWasm(bytes, name, macro) {
-  for (const [slot, input] of [bytes, encoder.encode(JSON.stringify({ name, macro }))].entries()) {
+function runWasm(bytes, name, macro, details) {
+  for (const [slot, input] of [bytes, encoder.encode(JSON.stringify({ name, macro, details }))].entries()) {
     const address = runtime.room(slot, input.length);
     new Uint8Array(runtime.memory.buffer, address, input.length).set(input);
   }
@@ -45,7 +45,27 @@ try {
       }
     }
   }
+
+  // The macros of the comparison with Excel, with the list of what each changes.
+  const source = readFileSync(new URL("ParityScenarios.bas", fixtures));
+  const input = join(directory, "web.bas");
+  for (const macro of Object.keys(JSON.parse(readFileSync(new URL("parity.json", fixtures), "utf8")))) {
+    // A .bas file begins with an empty workbook, so each macro follows Setup in one module.
+    const both = Buffer.from(source.toString("utf8") + `\nPublic Sub WebTest()\n    Setup\n    ${macro}\nEnd Sub\n`);
+    writeFileSync(input, both);
+    try {
+      const report = JSON.parse(execFileSync(binary, ["--code", input, "WebTest", "--json", "--changes", "--details", "50", "-o", output], { encoding: "utf8", timeout: 15000 }));
+      const web = runWasm(both, "web.bas", "WebTest", 50);
+      assert.deepStrictEqual(web.report, report, `${macro}: list of changes`);
+      assert.ok(web.report.changes.cells > 50 && web.report.changes.sheets.length, macro);
+      assert.ok(web.result.equals(readFileSync(output)), `${macro}: workbook bytes differ`);
+      passed++;
+    } finally {
+      unlinkSync(input);
+      rmSync(output, { force: true });
+    }
+  }
 } finally {
   rmdirSync(directory);
 }
-console.log(`Native CLI and WASM matched for all ${passed} Excel-authored workbook runs.`);
+console.log(`Native CLI and WASM matched for all ${passed} workbook runs.`);

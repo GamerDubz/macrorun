@@ -352,6 +352,17 @@ pub struct World {
     pub sheets: Vec<Sheet>,
     /// Goes up with every change that formulas may see.
     pub version: u64,
+    /// The workbook as it was, if a report of the changes is wanted.
+    pub before: Option<Box<crate::change::Before>>,
+}
+impl Book {
+    /// The parts that a report of the changes needs.
+    pub fn outline(&self) -> Book {
+        Book {
+            name: self.name.clone(), code: String::new(), sheets: self.sheets.clone(), names: self.names.clone(), styles: Styles::new("<styleSheet></styleSheet>", "").unwrap(), active: self.active,
+            mods: vec![], closed: self.closed, dirty: false, strings: vec![], files: vec![], main: String::new(), date1904: self.date1904,
+        }
+    }
 }
 
 const HEAD: &str = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#;
@@ -526,6 +537,7 @@ impl Sheet {
     }
     fn cells<'a>(&mut self, e: &mut crate::xml::Xml<'a>, strings: &[(Rc<str>, String)], shared: &mut HashMap<&'a str, (Rc<str>, u32, u32)>) {
         let (mut r, mut c) = (0u32, 0u32);
+        let mut arrays = vec![];
         while let Some(ev) = e.next() {
             match ev {
                 Ev::Open("row", a, _) => {
@@ -551,9 +563,9 @@ impl Sheet {
                     c = 0;
                 }
                 Ev::Close("row") => r += 1,
-                Ev::Close("sheetData") => return,
+                Ev::Close("sheetData") => return self.share(arrays),
                 Ev::Open("c", a, end) => {
-                    let (mut t, mut style) = ("n", 0);
+                    let (mut t, mut style, mut spills) = ("n", 0, false);
                     for (k, v) in attrs(a) {
                         match k {
                             "r" => {
@@ -563,6 +575,8 @@ impl Sheet {
                             }
                             "t" => t = v,
                             "s" => style = v.parse().unwrap_or(0),
+                            // Its size is not fixed, unlike that of an array formula of old.
+                            "cm" => spills = true,
                             _ => {}
                         }
                     }
@@ -612,6 +626,9 @@ impl Sheet {
                     if t == "inlineStr" {
                         v = text.into();
                     }
+                    if let Some(f) = f.as_ref().filter(|f| !spills && f.array.is_some_and(|a| a.size() > 1 && a.size() <= 1 << 20)) {
+                        arrays.push(f.clone());
+                    }
                     let row = r as usize;
                     if self.rows.len() <= row {
                         self.rows.resize_with(row + 1, Vec::new);
@@ -625,6 +642,23 @@ impl Sheet {
                     c = (c + 1).min(COLS - 1);
                 }
                 _ => {}
+            }
+        }
+    }
+    /// The file names an array formula in its first cell only.
+    fn share(&mut self, arrays: Vec<Rc<Formula>>) {
+        for f in arrays {
+            let Some(a) = f.array else { continue };
+            if self.rows.len() <= a.r1 as usize {
+                self.rows.resize_with(a.r1 as usize + 1, Vec::new);
+            }
+            for row in &mut self.rows[a.r0 as usize..=a.r1 as usize] {
+                if row.len() <= a.c1 as usize {
+                    row.resize(a.c1 as usize + 1, BLANK);
+                }
+                for x in &mut row[a.c0 as usize..=a.c1 as usize] {
+                    x.f.get_or_insert_with(|| f.clone());
+                }
             }
         }
     }
@@ -740,7 +774,8 @@ impl Sheet {
                     }
                 };
                 *o += ">";
-                if let Some(f) = &x.f {
+                // Of an array formula only the first cell says what it is.
+                if let Some(f) = x.f.as_ref().filter(|f| f.array.is_none_or(|a| (a.r0, a.c0) == (r, c as u32))) {
                     let formula = escape(&excel_formula(&f.text));
                     if let Some(a) = f.array {
                         let _ = write!(o, "<f t=\"array\" ref=\"{}\">{formula}</f>", a.name());
@@ -791,7 +826,7 @@ fn excel_formula(formula: &str) -> std::borrow::Cow<'_, str> {
             }
             let prefix = match formula[offset..end].to_ascii_uppercase().as_str() {
                 "FILTER" | "SORT" => "_xlfn._xlws.",
-                "AGGREGATE" | "BITAND" | "BITOR" | "BITXOR" | "CEILING.MATH" | "CONCAT"
+                "AGGREGATE" | "BITAND" | "BITOR" | "BITXOR" | "XOR" | "CEILING.MATH" | "CONCAT"
                 | "DAYS" | "FLOOR.MATH" | "FORECAST.LINEAR" | "IFNA" | "IFS"
                 | "ISOWEEKNUM" | "LET" | "MAXIFS" | "MINIFS" | "MODE.SNGL"
                 | "NORM.DIST" | "NORM.S.DIST" | "NORM.S.INV" | "NUMBERVALUE"
@@ -1023,6 +1058,11 @@ impl World {
             s.name = n;
         }
         s.code = String::new();
+        for p in s.parts.iter_mut().filter(|p| p.0 == "sheetPr") {
+            if let Some(c) = attr(p.1.trim_start_matches("<sheetPr").split('>').next().unwrap_or(""), "codeName").map(|c| format!(" codeName=\"{c}\"")) {
+                p.1 = p.1.replacen(&c, "", 1);
+            }
+        }
         (s.book, s.id, s.path, s.rid, s.dirty, s.gone, s.hidden) = (book, id, String::new(), String::new(), true, false, 0);
         self.sheets.push(s);
         let n = self.sheets.len() - 1;
@@ -1114,11 +1154,21 @@ impl World {
         for &s in &self.books[book].sheets {
             let sheet = &mut self.sheets[s];
             let mut hit = false;
+            // All cells of an array formula share it.
+            let mut arrays = HashMap::<*const Formula, (Rc<Formula>, Rc<Formula>)>::new();
             for c in sheet.rows.iter_mut().flatten() {
                 if let Some(old) = &c.f {
+                    if let Some((_, new)) = arrays.get(&Rc::as_ptr(old)) {
+                        c.f = Some(new.clone());
+                        continue;
+                    }
                     let t = f(&old.text, s);
                     if t != *old.text {
-                        c.f = Some(Formula::kept(&t, old.array, 0));
+                        let new = Formula::kept(&t, old.array, 0);
+                        if old.array.is_some() {
+                            arrays.insert(Rc::as_ptr(old), (old.clone(), new.clone()));
+                        }
+                        c.f = Some(new);
                         hit = true;
                     }
                 }
@@ -1153,6 +1203,9 @@ impl World {
         self.version += 1;
     }
     pub fn rename(&mut self, s: usize, new: &str) {
+        if let Some(b) = self.before.as_mut().filter(|b| s < b.world.sheets.len()) {
+            b.world.rename(s, new);
+        }
         let (old, book) = (self.sheets[s].name.to_lowercase(), self.sheets[s].book);
         self.sheets[s].name = new.into();
         self.books[book].dirty = true;
@@ -1169,6 +1222,13 @@ impl World {
     }
     /// Puts cells in or takes them out, and moves everything that points behind them.
     pub fn insert(&mut self, s: usize, a: Area, down: bool, delete: bool) -> Result<(), &'static str> {
+        self.shift(s, a, down, delete)?;
+        if let Some(b) = &mut self.before {
+            b.insert(s, a, down, delete);
+        }
+        Ok(())
+    }
+    fn shift(&mut self, s: usize, a: Area, down: bool, delete: bool) -> Result<(), &'static str> {
         let sheet = &mut self.sheets[s];
         sheet.dirty = true;
         let whole = if down { a.full_rows() } else { a.full_cols() };
@@ -1313,17 +1373,20 @@ impl World {
                 Some(r.text())
             })
         });
-        // Array formulas know where they stand.
+        // Array formulas know where they stand. The first cell of each comes first.
+        let mut arrays = HashMap::<*const Formula, (Rc<Formula>, Rc<Formula>)>::new();
         for r in 0..self.sheets[s].rows.len() {
             for c in 0..self.sheets[s].rows[r].len() {
                 let x = &mut self.sheets[s].rows[r][c];
                 if let Some(f) = &x.f
                     && let Some(was) = f.array
-                    && (was.r0, was.c0) != (r as u32, c as u32)
                 {
                     let (r, c) = (r as u32, c as u32);
-                    let b = Area { r0: r, c0: c, r1: r + was.rows() - 1, c1: c + was.cols() - 1 };
-                    x.f = Some(Formula::kept(&f.text, Some(b), 0));
+                    let new = arrays.entry(Rc::as_ptr(f)).or_insert_with(|| {
+                        let b = Area { r0: r, c0: c, r1: r + was.rows() - 1, c1: c + was.cols() - 1 };
+                        (f.clone(), if b == was { f.clone() } else { Formula::kept(&f.text, Some(b), 0) })
+                    });
+                    x.f = Some(new.1.clone());
                 }
             }
         }

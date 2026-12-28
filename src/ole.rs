@@ -137,26 +137,63 @@ fn unpack(b: &[u8]) -> Option<Vec<u8>> {
     }
     Some(o)
 }
-/// Packs it the simple way: every byte as it is.
+/// Packs as [MS-OVBA] 2.4.1 describes. Excel does not load a module with chunks that are left as they are.
 fn pack(b: &[u8]) -> Vec<u8> {
     let mut o = vec![1];
     for c in b.chunks(4096) {
-        // A chunk of plain bytes with flags would grow beyond 4096, so full ones stay raw.
-        if c.len() == 4096 {
-            o.extend(0x3FFFu16.to_le_bytes());
-            o.extend(c);
-            continue;
-        }
-        let d: Vec<u8> = c.chunks(8).flat_map(|c| [0].into_iter().chain(c.iter().copied())).collect();
-        if d.len() > 4096 {
-            // Rare: two halves would be two chunks, which only the last may be; pad with blanks instead.
+        let d = squeeze(c);
+        if d.len() <= 4096 {
+            o.extend((0xB000 | (d.len() - 1) as u16).to_le_bytes());
+            o.extend(d);
+        } else {
+            // See `packs`.
             let mut full = c.to_vec();
             full.resize(4096, b' ');
             o.extend(0x3FFFu16.to_le_bytes());
             o.extend(full);
-        } else {
-            o.extend((0xB000 | (d.len() - 1) as u16).to_le_bytes());
-            o.extend(d);
+        }
+    }
+    o
+}
+fn squeeze(c: &[u8]) -> Vec<u8> {
+    let (mut o, mut at) = (vec![], 0);
+    // Where the same three bytes were before: the last place, and from there the one before it.
+    let mut last = std::collections::HashMap::<&[u8], usize>::new();
+    let mut before = vec![usize::MAX; c.len()];
+    while at < c.len() {
+        let flags = o.len();
+        o.push(0);
+        for bit in 0..8 {
+            if at >= c.len() {
+                break;
+            }
+            let bits = 16 - (usize::BITS - at.saturating_sub(1).leading_zeros()).max(4);
+            let most = ((1usize << bits) + 2).min(c.len() - at);
+            let (mut best, mut from) = ((0, 0), c.get(at..at + 3).and_then(|k| last.get(k)).copied().unwrap_or(usize::MAX));
+            for _ in 0..64 {
+                if from == usize::MAX {
+                    break;
+                }
+                let n = (0..most).take_while(|i| c[from + i] == c[at + i]).count();
+                if n > best.0 {
+                    best = (n, at - from);
+                }
+                from = before[from];
+            }
+            let n = if best.0 >= 3 {
+                o[flags] |= 1 << bit;
+                o.extend((((best.1 - 1) << bits | (best.0 - 3)) as u16).to_le_bytes());
+                best.0
+            } else {
+                o.push(c[at]);
+                1
+            };
+            for (i, before) in before.iter_mut().enumerate().skip(at).take(n) {
+                if let Some(k) = c.get(i..i + 3) {
+                    *before = last.insert(k, i).unwrap_or(usize::MAX);
+                }
+            }
+            at += n;
         }
     }
     o
@@ -215,6 +252,27 @@ pub fn modules(b: &[u8]) -> Option<Vec<Module>> {
         }
     }
     Some(o)
+}
+
+/// The text of a module with the attributes that Excel wants.
+fn source(m: &Module) -> Vec<u8> {
+    let has = |k: &str| m.code.contains(k);
+    let mut code = String::new();
+    if !has("Attribute VB_Name") {
+        code += &format!("Attribute VB_Name = \"{}\"\r\n", m.name);
+        if m.kind == Kind::Document {
+            let id = if m.name == "ThisWorkbook" { "00020819" } else { "00020820" };
+            code += &format!("Attribute VB_Base = \"0{{{id}-0000-0000-C000-000000000046}}\"\r\nAttribute VB_GlobalNameSpace = False\r\nAttribute VB_Creatable = False\r\nAttribute VB_PredeclaredId = True\r\nAttribute VB_Exposed = True\r\nAttribute VB_TemplateDerived = False\r\nAttribute VB_Customizable = True\r\n");
+        } else if m.kind == Kind::Class {
+            code += "Attribute VB_GlobalNameSpace = False\r\nAttribute VB_Creatable = False\r\nAttribute VB_PredeclaredId = False\r\nAttribute VB_Exposed = False\r\n";
+        }
+    }
+    code += &m.code.replace("\r\n", "\n").replace('\n', "\r\n");
+    bytes(&code)
+}
+/// Whether Excel can load the module after packing. Only long random text does not get smaller, and Excel refuses it as it is.
+pub fn packs(m: &Module) -> bool {
+    source(m).chunks(4096).all(|c| squeeze(c).len() <= 4096)
 }
 
 /// Makes a `vbaProject.bin` that Excel opens. Documents must be there for the workbook and each sheet.
@@ -277,19 +335,7 @@ pub fn project(mods: &[Module]) -> Vec<u8> {
         names.push(0);
         names.extend(wide(&m.name));
         names.extend([0, 0]);
-        let has = |k: &str| m.code.contains(k);
-        let mut code = String::new();
-        if !has("Attribute VB_Name") {
-            code += &format!("Attribute VB_Name = \"{}\"\r\n", m.name);
-            if m.kind == Kind::Document {
-                let id = if m.name == "ThisWorkbook" { "00020819" } else { "00020820" };
-                code += &format!("Attribute VB_Base = \"0{{{id}-0000-0000-C000-000000000046}}\"\r\nAttribute VB_GlobalNameSpace = False\r\nAttribute VB_Creatable = False\r\nAttribute VB_PredeclaredId = True\r\nAttribute VB_Exposed = True\r\nAttribute VB_TemplateDerived = False\r\nAttribute VB_Customizable = True\r\n");
-            } else if m.kind == Kind::Class {
-                code += "Attribute VB_GlobalNameSpace = False\r\nAttribute VB_Creatable = False\r\nAttribute VB_PredeclaredId = False\r\nAttribute VB_Exposed = False\r\n";
-            }
-        }
-        code += &m.code.replace("\r\n", "\n").replace('\n', "\r\n");
-        files.push((format!("VBA/{}", m.name), pack(&bytes(&code))));
+        files.push((format!("VBA/{}", m.name), pack(&source(m))));
     }
     names.extend([0, 0]);
     dir.extend([0x10, 0, 0, 0, 0, 0]);
@@ -397,4 +443,25 @@ fn compound(files: Vec<(String, Vec<u8>)>) -> Vec<u8> {
     o.extend((0..109).flat_map(|i| if i < parts { fat_at + i as u32 } else { FREE }.to_le_bytes()));
     o.extend(body);
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_text_comes_back() {
+        let mut x = 1u32;
+        let mut noise = |n: usize, of: u32| (0..n).map(|_| { x = x.wrapping_mul(1664525).wrapping_add(1013904223); (x >> 16) as u8 % of as u8 + 32 }).collect::<Vec<u8>>();
+        for n in [0, 1, 3, 15, 16, 17, 4095, 4096, 4097, 9000] {
+            for t in [vec![b'a'; n], b"Range(1) = 2\r\n".iter().copied().cycle().take(n).collect(), noise(n, 5)] {
+                let p = pack(&t);
+                assert_eq!(unpack(&p).unwrap(), t);
+                assert!(p.len() <= n + n / 8 + 9);
+            }
+        }
+        let module = |code: Vec<u8>| Module { name: "T".into(), kind: Kind::Module, code: String::from_utf8(code).unwrap() };
+        assert!(packs(&module(b"Range(1) = 2\r\n".repeat(900))));
+        assert!(!packs(&module(noise(9000, 90))));
+    }
 }
