@@ -279,6 +279,9 @@ pub struct Vm {
     pub disk: crate::files::Files,
     pub ui: excel::Ui,
     pub deep: (usize, u32, u32),
+    /// The state of the workbook for which the results that fill several cells are in place.
+    pub settled: u64,
+    pub resized: bool,
     steps: u64,
     /// Steps after which it stops.
     pub limit: u64,
@@ -301,7 +304,26 @@ impl Vm {
     pub fn new(w: World, home: usize, prog: Program) -> Vm {
         let globals = prog.globals.iter().map(|d| Rc::new(RefCell::new(zero(d, &prog)))).collect();
         Vm {
-            w, prog: Rc::new(prog), globals, home, book: home, err: Default::default(), trace: None, out: vec![], live: false, notes: vec![], answers: Default::default(), files: HashMap::new(), dir: None, disk: Default::default(), ui: Default::default(), deep: (0, 0, 0), steps: 0, limit: u64::MAX,
+            w,
+            prog: Rc::new(prog),
+            globals,
+            home,
+            book: home,
+            err: Default::default(),
+            trace: None,
+            out: vec![],
+            live: false,
+            notes: vec![],
+            answers: Default::default(),
+            files: HashMap::new(),
+            dir: None,
+            disk: Default::default(),
+            ui: Default::default(),
+            deep: (0, 0, 0),
+            settled: 0,
+            resized: false,
+            steps: 0,
+            limit: u64::MAX,
             #[cfg(not(target_arch = "wasm32"))]
             until: None,
             depth: 0, seed: 0x50000, clock: None, line: String::new(), events: 0,

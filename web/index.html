@@ -54,6 +54,8 @@
   #log:empty { display: none; }
   #results #download { margin-top: .75rem; }
   #log { white-space: pre-wrap; overflow-wrap: anywhere; margin-block: .75rem; }
+  #safety ul { margin-block: .5rem; padding-left: 1.4rem; overflow-wrap: anywhere; }
+  #safety code { font-size: .85em; }
   #diagnostics { margin-block: .75rem; padding-left: 1.4rem; overflow-wrap: anywhere; }
   #changes { margin-top: 1.5rem; }
   #changes h3 { font-size: 1rem; margin: 1.25rem 0 .5rem; overflow-wrap: anywhere; }
@@ -104,6 +106,10 @@
     </div>
     <p id="status" role="status"></p>
     <ul id="diagnostics" hidden aria-label="Macro diagnostics"></ul>
+    <details id="safety" hidden>
+      <summary></summary>
+      <ul></ul>
+    </details>
   </form>
   <section id="results" aria-labelledby="results-title" hidden>
     <h2 id="results-title">Result</h2>
@@ -243,6 +249,7 @@
           return item;
         }));
         diagnostics.hidden = !report.diagnostics.length;
+        showSafety(report.safety);
         status.textContent = report.macros.length
           ? `${file.name} is ready.` : `No public macros found in ${file.name}.`;
         busy(false);
@@ -268,6 +275,24 @@
     });
   }
 
+  function showSafety(safety) {
+    const box = $("safety"), lines = [];
+    const add = (text, code) => {
+      const item = document.createElement("li");
+      item.textContent = text;
+      if (code) item.append(document.createElement("br"), Object.assign(document.createElement("code"), { textContent: code }));
+      lines.push(item);
+    };
+    if (safety.runs_by_itself.length) add(`Starts without being asked: ${safety.runs_by_itself.join(", ")}`);
+    for (const f of safety.findings) add(`${f.at}: ${f.means}`, f.code);
+    safety.workbook.forEach((text) => add(text));
+    box.querySelector("summary").textContent = safety.level === "high"
+      ? "Look at these macros before you run them in Excel" : "What these macros could do in Excel";
+    box.querySelector("ul").replaceChildren(...lines);
+    box.open = safety.level === "high";
+    box.hidden = !lines.length;
+  }
+
   function open(input) {
     stop(!cancel.hidden);
     resetResult();
@@ -275,6 +300,7 @@
     macros.replaceChildren(new Option("Choose a file first", ""));
     $("diagnostics").replaceChildren();
     $("diagnostics").hidden = true;
+    $("safety").hidden = true;
     busy(false);
     if (!input) { status.textContent = ""; return; }
     if (input.size > 64 * 1024 * 1024) {

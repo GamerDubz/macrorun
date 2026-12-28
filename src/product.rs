@@ -9,9 +9,11 @@ use std::path::PathBuf;
 pub const SPEC: &str = "Macrorun runs a supported subset of VBA and the Excel object model locally.
 Inputs: .xlsx and .xlsm workbooks, or standalone .bas source.
 Outputs: .xlsx without VBA by default, or .xlsm with VBA explicitly retained.
-Supported areas include procedures, arrays, classes, common worksheet formulas,
+Supported areas include procedures, arrays, classes, about 390 worksheet functions with
+LET, LAMBDA and results that fill several cells (Formula2),
 cell/range operations, formatting, worksheet management, and table operations.
-Check reports parser diagnostics. The runtime can reject additional operations.
+Check reports parser diagnostics, and under safety what the macros could do to a computer in Excel:
+start programs, download, write files, change macros, hide text, and what runs by itself. It is no virus scan. The runtime can reject additional operations.
 The runtime does not start processes, call external COM servers, or use the network.
 Only the native CLI can opt into macro file operations with --files.
 Dry-run reports every cell, formula, format, name, sheet and file that a macro changes, and writes nothing.
@@ -183,6 +185,13 @@ impl Workbook {
         Ok(Json::Map(vec![
             ("macros".into(), macros),
             ("diagnostics".into(), diagnostics),
+            (
+                "safety".into(),
+                crate::risk::report(
+                    &self.world.books[self.book].mods,
+                    self.world.books[self.book].parts(),
+                ),
+            ),
         ]))
     }
 

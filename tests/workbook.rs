@@ -61,11 +61,11 @@ fn runs_macros_and_saves_recalculated_formulas() {
     );
     assert_eq!(
         world.sheets[0].cell(4, 1).f.as_ref().unwrap().text.as_ref(),
-        "_xlfn.XMATCH(4,A1:A3)"
+        "XMATCH(4,A1:A3)"
     );
     assert_eq!(
         world.sheets[0].cell(0, 2).f.as_ref().unwrap().text.as_ref(),
-        "_xlfn.IFNA(_xlfn.XMATCH(8,A1:A3),\"XMATCH(\")"
+        "IFNA(XMATCH(8,A1:A3),\"XMATCH(\")"
     );
 }
 
@@ -528,4 +528,57 @@ fn xml_preserves_quoted_delimiters_and_stops_at_a_truncated_unicode_tag() {
     };
     assert_eq!(attr(attrs, "note"), Some("x > y"));
     assert!(events.next().is_none());
+}
+
+#[test]
+fn results_that_fill_several_cells_do_as_in_excel() {
+    let input = WorkbookInput {
+        name: "Spill.bas",
+        bytes: include_bytes!("excel/Spill.bas"),
+    };
+    let result = Workbook::open(input)
+        .unwrap()
+        .run("Go", &[], Limits::default(), false)
+        .unwrap();
+    let mut world = World::default();
+    let book = world.open(&result.bytes, "spill.xlsx").unwrap();
+    let log = world.sheets[world.find_sheet(book, "Log").unwrap()]
+        .rows
+        .iter()
+        .skip(1)
+        .map(|r| r[0].v.text().unwrap().to_string())
+        .collect::<Vec<_>>();
+    let want: Vec<&str> = include_str!("excel/spill.txt").lines().collect();
+    assert_eq!(log, want);
+    // Opened again, the first cells still have their formulas and the others only show a part.
+    let sheet = &world.sheets[0];
+    assert!(sheet.spills);
+    assert!(
+        macrorun::calc::own(sheet.cell(0, 9), 0, 9)
+            .is_some_and(|f| f.spill && &*f.text == "SEQUENCE(2,3)")
+    );
+    assert!(macrorun::calc::own(sheet.cell(1, 9), 1, 9).is_none());
+}
+
+#[test]
+fn check_says_what_macros_could_do() {
+    let input = WorkbookInput {
+        name: "a.bas",
+        bytes: b"Sub Auto_Open()\n  Shell \"calc\"\nEnd Sub",
+    };
+    let report = Workbook::open(input).unwrap().inspect().unwrap();
+    let safety = report.get("safety");
+    assert_eq!(safety.get("level").str(), Some("high"));
+    assert_eq!(
+        safety.get("findings").list()[0].get("at").str(),
+        Some("a:2")
+    );
+    let clean = Workbook::open(WorkbookInput {
+        name: "Report.bas",
+        bytes: REPORT.as_bytes(),
+    })
+    .unwrap()
+    .inspect()
+    .unwrap();
+    assert_eq!(clean.get("safety").get("level").str(), Some("none-found"));
 }

@@ -172,7 +172,16 @@ pub fn find_range(vm: &mut Vm, book: usize, sheet: usize, s: &str) -> Res<Rng> {
     }
     let mut o = Rng { sheet, areas: vec![], by: 'c' };
     for p in parts {
-        let mut at = At { book, sheet, r: 0, c: 0, arr: false, deep: 0, lets: vec![] };
+        let mut at = At {
+            book,
+            sheet,
+            r: 0,
+            c: 0,
+            arr: false,
+            deep: 0,
+            lets: vec![],
+            calls: 0,
+        };
         let got = calc::parse(p.trim(), &vm.w, book, sheet).map(|f| calc::eval(vm, &mut at, &f));
         match got {
             Some(Ok(X::R(s, a))) => { o.sheet = s; o.areas.push(a) }
@@ -297,11 +306,22 @@ fn text(vm: &mut Vm, s: usize, r: u32, c: u32) -> String {
 }
 fn formula(vm: &Vm, s: usize, r: u32, c: u32) -> Val {
     let x = vm.w.sheets[s].cell(r, c);
-    match &x.f { Some(f) => format!("={}", f.text).into(), None => match &x.v { Val::Err(e) => calc::err_text(*e).into(), Val::Double(n) => crate::book::general(*n).into(), Val::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(), Val::Empty => "".into(), v => v.clone() } }
+    let part = x.f.is_some();
+    match calc::own(x, r, c) {
+        Some(f) => format!("={}", f.text).into(),
+        None if part => "".into(),
+        None => match &x.v {
+            Val::Err(e) => calc::err_text(*e).into(),
+            Val::Double(n) => crate::book::general(*n).into(),
+            Val::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
+            Val::Empty => "".into(),
+            v => v.clone(),
+        },
+    }
 }
 
 /// R[1]C[-2] as seen from a cell, made into A1 references.
-fn from_r1c1(s: &str, r: u32, c: u32) -> Res<String> {
+pub fn from_r1c1(s: &str, r: u32, c: u32) -> Res<String> {
     let b = s.as_bytes();
     let word = |x: u8| x.is_ascii_alphanumeric() || x == b'_' || x == b'.' || x >= 128;
     // One axis: R, R5 or R[-2]; gives place, fixed or not, and how long it is.
@@ -388,6 +408,14 @@ enum How {
     Value,
     Plain,
     R1c1,
+    /// As Formula2 does it: the result fills the cells beside it.
+    Flow,
+    FlowR1c1,
+}
+impl How {
+    fn r1c1(self) -> bool {
+        matches!(self, How::R1c1 | How::FlowR1c1)
+    }
 }
 /// What typed text turns into, and the format that it brings along.
 fn typed(s: &str) -> (Val, Option<&'static str>) {
@@ -483,20 +511,40 @@ fn enter(vm: &mut Vm, s: usize, r: u32, c: u32, v: Val, how: How) -> Res<()> {
             if t.len() > 32767 && t.chars().count() > 32767 {
                 return bad("a cell holds at most 32767 characters");
             }
-            if *code == *"@" && !(t.starts_with('=') && how == How::R1c1) {
-                (if t.is_empty() { Val::Empty } else { Val::Str(t) }, None)
+            if *code == *"@" && !(t.starts_with('=') && how.r1c1()) {
+                (
+                    if t.is_empty() {
+                        Val::Empty
+                    } else {
+                        Val::Str(t)
+                    },
+                    None,
+                )
             } else if t.starts_with('=') && t.len() > 1 {
-                let mut x = if how == How::R1c1 { from_r1c1(&t[1..], r, c)? } else { t[1..].to_string() };
-                let mut parsed = calc::parse(&x, &vm.w, book, s).filter(|_| how == How::R1c1 || !relative_r1c1(&x));
+                let mut x = if how.r1c1() {
+                    from_r1c1(&t[1..], r, c)?
+                } else {
+                    t[1..].to_string()
+                };
+                let mut parsed =
+                    calc::parse(&x, &vm.w, book, s).filter(|_| how.r1c1() || !relative_r1c1(&x));
                 // Excel takes =RC[-1] here too.
-                if parsed.is_none() && how != How::R1c1 && relative_r1c1(&x) {
+                if parsed.is_none() && !how.r1c1() && relative_r1c1(&x) {
                     x = from_r1c1(&x, r, c)?;
                     parsed = calc::parse(&x, &vm.w, book, s);
                 }
                 let Some(parsed) = parsed else {
                     return bad(&format!("Application-defined or object-defined error: ={x} is not a formula"));
                 };
-                f = Some(Formula::new(&x));
+                let x = crate::prefix::shown(&x);
+                f = Some(
+                    if matches!(how, How::Flow | How::FlowR1c1) && parsed.wide() {
+                        vm.w.sheets[s].spills = true;
+                        Formula::flowing(&x, r, c)
+                    } else {
+                        Formula::new(&x)
+                    },
+                );
                 (Val::Empty, formula_number_format(&vm.w, &parsed))
             } else if let Some(q) = t.strip_prefix('\'') {
                 (q.into(), None)
@@ -557,8 +605,14 @@ fn write(vm: &mut Vm, r: &Rc<Rng>, v: Val, how: How) -> Res<()> {
     allowed(vm, r)?;
     for a in &r.areas {
         // Values in one part of an array formula cannot change alone.
-        if let Some(f) = vm.w.sheets[r.sheet].cell(a.r0, a.c0).f.as_ref().and_then(|f| f.array)
-            && (a.meet(&f) != Some(f)) && f.size() > 1
+        if let Some(f) = vm.w.sheets[r.sheet]
+            .cell(a.r0, a.c0)
+            .f
+            .as_ref()
+            .filter(|f| !f.spill)
+            .and_then(|f| f.array.get())
+            && (a.meet(&f) != Some(f))
+            && f.size() > 1
         {
             return bad("You can't change part of an array.");
         }
@@ -584,7 +638,7 @@ fn write(vm: &mut Vm, r: &Rc<Rng>, v: Val, how: How) -> Res<()> {
                     }
                 }
             }
-            Val::Str(t) if t.starts_with('=') && how != How::R1c1 => {
+            Val::Str(t) if t.starts_with('=') && !how.r1c1() => {
                 for i in 0..a.rows() {
                     for j in 0..a.cols() {
                         let t = if i + j == 0 { t.to_string() } else { format!("={}", moved(&t[1..], i as i64, j as i64)) };
@@ -892,11 +946,31 @@ fn paste(vm: &mut Vm, from: &Rng, to: &Rng, what: i32, op: i32, skip: bool, turn
                         continue;
                     }
                     let mut v = x.v.clone();
-                    let mut f = if values { None } else {
-                        x.f.as_ref().map(|f| {
-                            let mut t = moved(&f.text, r as i64 - rows[i] as i64, c as i64 - cols[j] as i64);
+                    let own = calc::own(x, rows[i], cols[j]);
+                    if !values
+                        && own.is_none()
+                        && let Some(a) = x.f.as_ref().and_then(|f| f.array.get())
+                        && rows.contains(&a.r0)
+                        && cols.contains(&a.c0)
+                    {
+                        // The formula comes along and fills this cell again.
+                        v = Val::Empty;
+                    }
+                    let mut f = if values {
+                        None
+                    } else {
+                        own.map(|f| {
+                            let mut t = moved(
+                                &f.text,
+                                r as i64 - rows[i] as i64,
+                                c as i64 - cols[j] as i64,
+                            );
                             if !same && f.text.contains('!') && old.is_some() {
                                 t = f.text.to_string();
+                            }
+                            if f.spill {
+                                vm.w.sheets[to.sheet].spills = true;
+                                return Formula::flowing(&t, r, c);
                             }
                             Formula::new(&t)
                         })
@@ -1439,7 +1513,16 @@ pub fn doc(vm: &mut Vm, n: &str) -> Res<Val> {
 }
 fn function(vm: &mut Vm, f: F, a: Args, strict: bool) -> Res<Val> {
     let s = active(vm);
-    let at = At { book: vm.book, sheet: s, r: 0, c: 0, arr: true, deep: 0, lets: vec![] };
+    let at = At {
+        book: vm.book,
+        sheet: s,
+        r: 0,
+        c: 0,
+        arr: true,
+        deep: 0,
+        lets: vec![],
+        calls: 0,
+    };
     let l = a.v.into_iter().map(calc::from_val).collect();
     match calc::apply(vm, &at, f, l).and_then(|x| calc::to_val(vm, &at, x, matches!(f, F::index | F::offset | F::indirect))) {
         Ok(Val::Err(e)) | Err(e) if e == calc::UNKNOWN => say(438, format!("this use of a worksheet function is not supported ({e})")),
@@ -2068,8 +2151,19 @@ fn app(vm: &mut Vm, n: &Name, a: Args) -> Res<Val> {
 fn evaluate(vm: &mut Vm, s: usize, a: &Args) -> Res<Val> {
     let t = a.need(0, "name")?.text()?;
     let t = t.strip_prefix('=').unwrap_or(&t);
-    let mut at = At { book: vm.w.sheets[s].book, sheet: s, r: 0, c: 0, arr: true, deep: 0, lets: vec![] };
-    let Some(f) = calc::parse(t, &vm.w, at.book, s) else { return Ok(Val::Err(calc::VALUE)) };
+    let mut at = At {
+        book: vm.w.sheets[s].book,
+        sheet: s,
+        r: 0,
+        c: 0,
+        arr: true,
+        deep: 0,
+        lets: vec![],
+        calls: 0,
+    };
+    let Some(f) = calc::parse(t, &vm.w, at.book, s) else {
+        return Ok(Val::Err(calc::VALUE));
+    };
     match calc::eval(vm, &mut at, &f).and_then(|x| calc::to_val(vm, &at, x, true)) {
         Err(calc::UNKNOWN) => say(438, format!("{t} cannot be worked out here")),
         r => Ok(r.unwrap_or_else(Val::Err)),
@@ -2370,16 +2464,77 @@ fn range_get(vm: &mut Vm, r: &Rc<Rng>, n: &Name, a: Args) -> Res<Val> {
         N::currentregion => cells(s, vec![region(vm, r)])?,
         N::worksheet | N::parent => obj(Obj::Sheet(s))?,
         N::application => obj(Obj::App)?,
-        N::areas => { let l = Obj::Areas(r.clone()); if a.is_empty() { obj(l)? } else { return get(vm, &l, &Name::new("item"), a) } }
-        N::text => { let t = text(vm, s, b.r0, b.c0); for x in &r.areas { for i in x.r0..=x.r1.min(x.r0 + 5000) { for c in x.c0..=x.c1.min(x.c0 + 50) { if text(vm, s, i, c) != t { return Ok(Val::Null) } } } } t.into() }
-        N::formula | N::formulalocal | N::formula2 => return grid(vm, &|vm, r, c| formula(vm, s, r, c)),
-        N::formular1c1 | N::formular1c1local | N::formula2r1c1 => return grid(vm, &|vm, r, c| match &vm.w.sheets[s].cell(r, c).f { Some(f) => format!("={}", to_r1c1(&f.text, r, c)).into(), None => formula(vm, s, r, c) }),
+        N::areas => {
+            let l = Obj::Areas(r.clone());
+            if a.is_empty() {
+                obj(l)?
+            } else {
+                return get(vm, &l, &Name::new("item"), a);
+            }
+        }
+        N::text => {
+            let t = text(vm, s, b.r0, b.c0);
+            for x in &r.areas {
+                for i in x.r0..=x.r1.min(x.r0 + 5000) {
+                    for c in x.c0..=x.c1.min(x.c0 + 50) {
+                        if text(vm, s, i, c) != t {
+                            return Ok(Val::Null);
+                        }
+                    }
+                }
+            }
+            t.into()
+        }
+        N::formula | N::formulalocal => return grid(vm, &|vm, r, c| formula(vm, s, r, c)),
+        N::formula2 => {
+            return grid(
+                vm,
+                &|vm, r, c| match calc::own(vm.w.sheets[s].cell(r, c), r, c) {
+                    // Formulas of the old kind take one value of many, which @ says here.
+                    Some(f)
+                        if !f.spill
+                            && f.array.get().is_none()
+                            && matches!(calc::parse(&f.text, &vm.w, vm.w.sheets[s].book, s), Some(x @ (Fx::Call(..) | Fx::Ref(..))) if x.wide()) =>
+                    {
+                        format!("=@{}", f.text).into()
+                    }
+                    _ => formula(vm, s, r, c),
+                },
+            );
+        }
+        N::formular1c1 | N::formular1c1local | N::formula2r1c1 => {
+            return grid(
+                vm,
+                &|vm, r, c| match calc::own(vm.w.sheets[s].cell(r, c), r, c) {
+                    Some(f) => format!("={}", to_r1c1(&f.text, r, c)).into(),
+                    None => formula(vm, s, r, c),
+                },
+            );
+        }
         N::formulaarray => formula(vm, s, b.r0, b.c0),
         N::hasformula | N::hasarray => {
             let sheet = &vm.w.sheets[s];
-            let hit = |r: u32, c: u32| sheet.cell(r, c).f.as_ref().is_some_and(|f| n.n == N::hasformula || f.array.is_some());
-            let count: u64 = r.areas.iter().filter_map(|a| sheet.clip(a)).map(|a| (a.r0..=a.r1).map(|r| (a.c0..=a.c1).filter(|c| hit(r, *c)).count() as u64).sum::<u64>()).sum();
-            if count == 0 { false.into() } else if count == r.areas.iter().map(|a| a.size()).sum::<u64>() { true.into() } else { Val::Null }
+            let hit = |r: u32, c: u32| {
+                calc::own(sheet.cell(r, c), r, c)
+                    .is_some_and(|f| n.n == N::hasformula || !f.spill && f.array.get().is_some())
+            };
+            let count: u64 = r
+                .areas
+                .iter()
+                .filter_map(|a| sheet.clip(a))
+                .map(|a| {
+                    (a.r0..=a.r1)
+                        .map(|r| (a.c0..=a.c1).filter(|c| hit(r, *c)).count() as u64)
+                        .sum::<u64>()
+                })
+                .sum();
+            if count == 0 {
+                false.into()
+            } else if count == r.areas.iter().map(|a| a.size()).sum::<u64>() {
+                true.into()
+            } else {
+                Val::Null
+            }
         }
         N::numberformat | N::numberformatlocal => look(vm, r, |s, x| Val::Str(s.code(x).clone())),
         N::font => obj(Obj::Font(r.clone()))?,
@@ -2669,9 +2824,40 @@ fn range_get(vm: &mut Vm, r: &Rc<Rng>, n: &Name, a: Args) -> Res<Val> {
             }
             true.into()
         }
-        N::next | N::previous => { let (y, x) = (b.r0 as i64, if n.n == N::next { 1 } else { -1 }); cells(s, vec![offset(&Area::one(y as u32, b.c0), 0, x)?])? }
-        N::currentarray => { let f = vm.w.sheets[s].cell(b.r0, b.c0).f.as_ref().and_then(|f| f.array); return f.map_or(bad("No cells were found."), |f| cells(s, vec![f])) }
-        N::listobject => obj(vm.w.sheets[s].tables.iter().position(|t| t.area.has(b.r0, b.c0)).map_or(Obj::Nothing, |t| Obj::Table(s, t, 't', None)))?,
+        N::next | N::previous => {
+            let (y, x) = (b.r0 as i64, if n.n == N::next { 1 } else { -1 });
+            cells(s, vec![offset(&Area::one(y as u32, b.c0), 0, x)?])?
+        }
+        N::hasspill | N::spillingtorange | N::spillparent => {
+            calc::settle(vm);
+            let a = vm.w.sheets[s]
+                .cell(b.r0, b.c0)
+                .f
+                .as_ref()
+                .filter(|f| f.spill)
+                .and_then(|f| f.array.get())
+                .filter(|a| a.size() > 1);
+            return match a {
+                a if n.n == N::hasspill => Ok(a.is_some().into()),
+                Some(a) if n.n == N::spillparent => cells(s, vec![Area::one(a.r0, a.c0)]),
+                Some(a) if (a.r0, a.c0) == (b.r0, b.c0) => cells(s, vec![a]),
+                _ => bad("No cells were found."),
+            };
+        }
+        N::currentarray => {
+            let f = vm.w.sheets[s]
+                .cell(b.r0, b.c0)
+                .f
+                .as_ref()
+                .filter(|f| !f.spill)
+                .and_then(|f| f.array.get());
+            return f.map_or(bad("No cells were found."), |f| cells(s, vec![f]));
+        }
+        N::listobject => obj(vm.w.sheets[s]
+            .tables
+            .iter()
+            .position(|t| t.area.has(b.r0, b.c0))
+            .map_or(Obj::Nothing, |t| Obj::Table(s, t, 't', None)))?,
         N::name => {
             let me = full_name(vm, r).to_lowercase();
             let k = vm.w.sheets[s].book;
@@ -3019,9 +3205,11 @@ fn range_put(vm: &mut Vm, r: &Rc<Rng>, n: &Name, a: Args, v: Val, _set: bool) ->
     }
     let align = |vm: &mut Vm, k: &'static str, v: Option<String>| restyle(vm, r, |s, x| s.set_align(x, k, v.as_deref()));
     match n.n {
-        N::value | N::formula | N::formulalocal | N::formula2 => write(vm, r, v, How::Value),
+        N::value | N::formula | N::formulalocal => write(vm, r, v, How::Value),
+        N::formula2 => write(vm, r, v, How::Flow),
+        N::formula2r1c1 => write(vm, r, v, How::FlowR1c1),
         N::value2 => write(vm, r, v, How::Plain),
-        N::formular1c1 | N::formular1c1local | N::formula2r1c1 => write(vm, r, v, How::R1c1),
+        N::formular1c1 | N::formular1c1local => write(vm, r, v, How::R1c1),
         N::formulaarray => {
             let t = v.text()?;
             let Some(t) = t.strip_prefix('=') else { return write(vm, r, v, How::Value) };

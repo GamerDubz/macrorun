@@ -254,6 +254,39 @@ pub fn modules(b: &[u8]) -> Option<Vec<Module>> {
     Some(o)
 }
 
+/// Is the project locked for viewing, and does it have a password?
+pub fn guard(b: &[u8]) -> Option<(bool, bool)> {
+    let files = streams(b)?;
+    let text = letters(
+        &files
+            .iter()
+            .find(|f| f.0.eq_ignore_ascii_case("PROJECT"))?
+            .1,
+        1252,
+    );
+    // The project text hides these few bytes by a simple running sum.
+    let open = |key: &str| -> Option<Vec<u8>> {
+        let hex = text
+            .lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix("=\"")?.strip_suffix('"'))?;
+        let b: Vec<u8> = (0..hex.len() / 2)
+            .filter_map(|i| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok())
+            .collect();
+        let (seed, version, key) = (*b.first()?, *b.get(1)?, *b.get(2)?);
+        let (mut before, mut last, mut plain) = (version, key, seed ^ key);
+        let mut o = vec![];
+        for c in &b[3..] {
+            let x = c ^ before.wrapping_add(plain);
+            (before, last, plain) = (last, *c, x);
+            o.push(x);
+        }
+        let from = (seed & 6) as usize / 2;
+        let size = n32(&o, from)?;
+        (seed ^ version == 2).then_some(o.get(from + 4..(from + 4).checked_add(size)?)?.to_vec())
+    };
+    Some((open("CMG")?.iter().any(|x| *x != 0), open("DPB")? != [0]))
+}
+
 /// The text of a module with the attributes that Excel wants.
 fn source(m: &Module) -> Vec<u8> {
     let has = |k: &str| m.code.contains(k);
@@ -449,6 +482,10 @@ fn compound(files: Vec<(String, Vec<u8>)>) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn knows_a_project_without_a_lock() {
+        assert_eq!(guard(&project(&[])), Some((false, false)));
+    }
     #[test]
     fn packed_text_comes_back() {
         let mut x = 1u32;

@@ -21,7 +21,8 @@ UTF-8 and Windows-1252. Packing a `.bas` into `.xlsm` requires source
 characters representable in Windows-1252.
 
 `list` shows compiled public procedures. `check` prints JSON containing the
-same list and parser diagnostics. It exits with 1 when diagnostics are present.
+same list, parser diagnostics, and what the macros could do to a computer. It
+exits with 1 when diagnostics are present.
 An input or runtime failure exits with 2 and a message on stderr. `--json` on
 a run emits the return value, printed lines, and calculation notes. Arguments
 are passed as strings and converted to each VBA parameter's declared type.
@@ -58,6 +59,34 @@ Results are stored together or not at all. The files that a macro writes stay
 in memory until it has finished. Then they and the new workbook are put in
 place in one go. If the macro fails, or one of the files cannot be stored,
 everything stays as it was.
+
+## See what a macro could do before you trust it
+
+`check` reads the source and runs nothing. Under `safety` it lists each line
+that can start a program, download, write or delete files, change the registry
+or other macros, call Windows functions, or hide text, and the procedures that
+start by themselves when Excel opens the file:
+
+```
+"safety":{"level":"high","runs_by_itself":["ThisWorkbook.Workbook_Open"],
+ "findings":[{"risk":"starts-programs","at":"ThisWorkbook:3",
+  "code":"Set x = CreateObject(\"WScript.Shell\")","means":"It can start another program."}],
+ "workbook":[]}
+```
+
+It also says when a project is locked or signed, and when a workbook has Excel
+4 macro sheets or embedded objects, which it does not look into. It is a list
+of things to look at and no virus scan: `none-found` does not prove that a file
+is safe.
+
+## Formulas
+
+About 390 worksheet functions work, with `LET`, `LAMBDA` and its helpers, and
+array results that fill the cells beside them (`Formula2`, `A1#`, `@`).
+`tests/excel/formulas.tsv` has 2,090 formulas with the answers of Excel 16, and
+every one gives the same here; `XIRR` agrees to eight digits. Missing are the
+functions for bonds and complex numbers, cubes, `GROUPBY`, `PIVOTBY`,
+`FORECAST.ETS`, and those that need the internet.
 
 ## Install
 
@@ -130,6 +159,10 @@ with its VBA retained, and an `.xlsm` saved directly from `.bas` source. The
 execution check uses a separate Excel instance with its default automation
 settings and opens only the generated fixtures.
 
+Run `python tools/record_formulas.py` to ask Excel for the answers in
+`tests/excel/formulas.tsv` again, and `python tools/compare_excel_spill.py` to
+compare step by step how array results fill cells.
+
 Run `python tools/compare_excel_authored.py` on Windows with Excel and
 `pywin32` to compare the same six macro runs in Excel and Macrorun. The
 fixtures in `tests/excel` were authored and saved in Excel using synthetic data.
@@ -157,9 +190,9 @@ the browser version, already loaded, in Node 24.
 
 | | Program | WASM |
 |---|---:|---:|
-| Ledger saved by Excel | 39.0 ms | 2.1 ms |
-| Statistics of 24,000 rows | 137.1 ms | 97.6 ms |
-| Size on disk (Windows) | 3.53 MiB | 1.47 MiB |
+| Ledger saved by Excel | 41.0 ms | 2.3 ms |
+| Statistics of 24,000 rows | 134.7 ms | 99.3 ms |
+| Size on disk (Windows) | 4.05 MiB | 1.69 MiB |
 
 Run `node bench/bench.mjs` after building. It checks that no result has changed
 and compares with `bench/results.json`, which has every sample. The 24,000 rows

@@ -24,7 +24,7 @@ Arguments after -- are passed to the macro as strings even if they start with --
 ";
 
 const TOOLS: &str = r#"[
-  {"name":"inspect","description":"List macros and parser diagnostics for a workbook or BAS file in the current workspace.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},
+  {"name":"inspect","description":"List macros and parser diagnostics for a workbook or BAS file in the current workspace, and in `safety` what its code could do in Excel: start by itself, run programs, touch files or the network. Runs nothing.","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}},
   {"name":"run","description":"Run a named macro with file access disabled. Optionally save to a new .xlsx file in the current workspace. With dry_run it saves nothing and returns every cell, formula, format, name and sheet that the macro changes.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"macro":{"type":"string"},"arguments":{"type":"array","items":{"type":"string"}},"output":{"type":"string"},"dry_run":{"type":"boolean"},"details":{"type":"integer","description":"How many single cells of each sheet a dry run lists; 50 if left out. The changed ranges are always complete."}},"required":["path","macro"]}},
   {"name":"spec","description":"Read the supported operations and limits.","inputSchema":{"type":"object","properties":{}}}
 ]"#;

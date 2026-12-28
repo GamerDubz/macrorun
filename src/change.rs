@@ -47,8 +47,14 @@ fn same(a: &Val, b: &Val) -> bool {
         (x, y) => x == y && matches!(a, Val::Err(_)) == matches!(b, Val::Err(_)),
     }
 }
-fn formula(c: &Cell) -> Option<String> {
-    c.f.as_ref().map(|f| if f.array.is_some() { format!("{{={}}}", f.text) } else { format!("={}", f.text) })
+fn formula(x: &Cell, r: u32, c: u32) -> Option<String> {
+    crate::calc::own(x, r, c).map(|f| {
+        if !f.spill && f.array.get().is_some() {
+            format!("{{={}}}", f.text)
+        } else {
+            format!("={}", f.text)
+        }
+    })
 }
 fn blank(c: &Cell) -> bool {
     matches!(c.v, Val::Empty) && c.f.is_none()
@@ -151,12 +157,15 @@ impl Before {
             let sheet = &self.world.sheets[s];
             let lost: Vec<Json> = sheet.clip(&a).map_or(vec![], |a| {
                 let all = (a.r0..=a.r1).flat_map(|r| (a.c0..=a.c1).map(move |c| (r, c)));
-                all.filter(|x| !blank(sheet.cell(x.0, x.1))).map(|(r, c)| {
-                    let x = sheet.cell(r, c);
-                    let mut o = vec![("cell", str(Area::one(r, c).name())), ("was", value(&x.v))];
-                    o.extend(formula(x).map(|f| ("formula_was", str(f))));
-                    map(o)
-                }).collect()
+                all.filter(|x| !blank(sheet.cell(x.0, x.1)))
+                    .map(|(r, c)| {
+                        let x = sheet.cell(r, c);
+                        let mut o =
+                            vec![("cell", str(Area::one(r, c).name())), ("was", value(&x.v))];
+                        o.extend(formula(x, r, c).map(|f| ("formula_was", str(f))));
+                        map(o)
+                    })
+                    .collect()
             });
             o.push(("lost", Json::List(lost)));
         }
@@ -265,7 +274,7 @@ impl Diff<'_> {
                 if blank(x) && blank(y) {
                     continue;
                 }
-                let (f, g) = (formula(x), formula(y));
+                let (f, g) = (formula(x, r, c), formula(y, r, c));
                 let (moved, equal) = (f != g, same(&x.v, &y.v));
                 if !moved && equal {
                     continue;
