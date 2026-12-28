@@ -29,10 +29,10 @@ are passed as strings and converted to each VBA parameter's declared type.
 ## Install
 
 Download the program for Windows, Linux or macOS from the [releases](https://github.com/GamerDubz/macrorun/releases), unpack it and run it.
-Or build it with Rust 1.99 or newer:
+Or install it from [crates.io](https://crates.io/crates/macrorun) with Rust 1.99 or newer:
 
 ```
-cargo install --git https://github.com/GamerDubz/macrorun
+cargo install macrorun
 ```
 
 ## Browser and MCP
