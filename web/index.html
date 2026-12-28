@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Macrorun — Run VBA locally</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --background: #f4f6f2; --surface: #fff; --text: #192922;
+    --muted: #4d6055; --border: #c7d1c9; --action: #185c44; --hover: #114433;
+    --focus: #1c7657; --disabled: #dce5dd; --disabled-text: #47594c;
+    --space: 1rem; --edge: clamp(1rem, 4vw, 2.5rem); --radius: .625rem;
+    font: 100%/1.55 system-ui, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --background: #141b18; --surface: #1d2823; --text: #f1f6f2;
+      --muted: #b8c8be; --border: #52665a; --action: #246b50; --hover: #19543e;
+      --focus: #87d8ae; --disabled: #32483e; --disabled-text: #bbcfc2;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--background); color: var(--text); }
+  header { border-bottom: 1px solid var(--border); }
+  header div, main { max-width: 56rem; margin-inline: auto; padding-inline: var(--edge); }
+  header div { font-weight: 700; padding-block: var(--space); }
+  main { padding-block: clamp(1.5rem, 5vw, 3rem); }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: clamp(2rem, 6vw, 3.25rem); line-height: 1.12; letter-spacing: -.035em; }
+  h2 { font-size: 1.125rem; }
+  p { color: var(--muted); }
+  h1 + p { margin-top: .65rem; }
+  form, #results { margin-top: 1.5rem; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: var(--edge); }
+  .field { display: grid; gap: .375rem; margin-bottom: var(--space); }
+  label { font-weight: 650; }
+  input, select, textarea, button, .button {
+    min-height: 44px; min-width: 0; border: 1px solid var(--border); border-radius: .4rem;
+    font: inherit; padding: .5rem .75rem; color: inherit; background: var(--surface);
+  }
+  input, select, textarea { width: 100%; }
+  input::file-selector-button { min-height: 44px; margin-right: .5rem; cursor: pointer; font: inherit; }
+  textarea { min-height: 5rem; resize: vertical; }
+  summary { min-height: 44px; padding-block: .6rem; cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+  .actions { display: flex; align-items: center; flex-wrap: wrap; gap: .625rem; }
+  button, .button { cursor: pointer; text-decoration: none; font-weight: 650; }
+  .button { display: inline-flex; align-items: center; }
+  button:hover { border-color: var(--focus); }
+  .primary { background: var(--action); color: white; border-color: var(--action); }
+  .primary:hover { background: var(--hover); }
+  button:active, .button:active { box-shadow: inset 0 0 0 2px var(--border); }
+  button:disabled { cursor: default; background: var(--disabled); color: var(--disabled-text); border-color: var(--border); }
+  #status { min-height: 1.55em; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: .75rem; }
+  #log { white-space: pre-wrap; overflow-wrap: anywhere; margin-block: .75rem; }
+  #diagnostics { margin-block: .75rem; padding-left: 1.4rem; overflow-wrap: anywhere; }
+  .skip { position: fixed; inset: .75rem auto auto .75rem; transform: translateY(-180%); }
+  .skip:focus { transform: none; }
+</style>
+<a class="skip button primary" href="#main">Skip to content</a>
+<header><div>Macrorun</div></header>
+<main id="main">
+  <h1>Run Excel macros</h1>
+  <p>Run VBA in your browser and save the results as a new workbook. Your files stay on this device.</p>
+  <form id="runner">
+    <div class="field">
+      <label for="source">Workbook or VBA source</label>
+      <input id="source" type="file" accept=".xlsm,.xlsx,.bas" aria-describedby="file-types">
+      <p id="file-types">Choose an .xlsm, .xlsx, or .bas file.</p>
+    </div>
+    <div class="field">
+      <label for="macro">Macro</label>
+      <select id="macro" disabled><option>Choose a file first</option></select>
+    </div>
+    <details>
+      <summary>Macro inputs</summary>
+      <div class="field">
+        <label for="arguments">Arguments, one per line</label>
+        <textarea id="arguments" rows="2" spellcheck="false"></textarea>
+      </div>
+      <div class="field">
+        <label for="answers">InputBox answers, one per line</label>
+        <textarea id="answers" rows="2" spellcheck="false"></textarea>
+      </div>
+    </details>
+    <div class="actions">
+      <button type="submit" id="run" class="primary" disabled>Run macro</button>
+      <button type="button" id="sample">Try a sample</button>
+      <button type="button" id="cancel" hidden>Cancel</button>
+    </div>
+    <p id="status" role="status"></p>
+    <ul id="diagnostics" hidden aria-label="Macro diagnostics"></ul>
+  </form>
+  <section id="results" aria-labelledby="results-title" hidden>
+    <h2 id="results-title">Result</h2>
+    <pre id="log"></pre>
+    <a class="button" id="download">Download workbook</a>
+  </section>
+</main>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const source = $("source"), macros = $("macro"), status = $("status");
+  const run = $("run"), cancel = $("cancel"), results = $("results"), download = $("download");
+  let file, worker, timer, downloadUrl;
+
+  function busy(active) {
+    cancel.hidden = !active;
+    macros.disabled = active || !macros.value;
+    run.disabled = macros.disabled;
+  }
+
+  function stop(terminate = false) {
+    clearTimeout(timer);
+    if (terminate) {
+      worker?.terminate();
+      worker = undefined;
+    }
+    busy(false);
+  }
+
+  function resetResult() {
+    results.hidden = true;
+    if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+    downloadUrl = undefined;
+    download.removeAttribute("href");
+  }
+
+  function request(procedure) {
+    resetResult();
+    try {
+      worker ||= new Worker("worker.js");
+    } catch {
+      status.textContent = "Could not start the runtime. Open this page from the Macrorun server or a static website.";
+      return;
+    }
+    const active = worker;
+    const lines = (id) => $(id).value === "" ? [] : $(id).value.split(/\r?\n/);
+    const failed = (message) => {
+      stop(true);
+      status.textContent = message;
+    };
+    active.onmessage = ({ data: { report, workbook } }) => {
+      if (worker !== active) return;
+      stop();
+      if (report.error) {
+        status.textContent = report.error;
+      } else if (procedure === undefined) {
+        macros.replaceChildren(...report.macros.map((name) => new Option(name, name)));
+        if (!report.macros.length) macros.add(new Option("No public macros", ""));
+        const diagnostics = $("diagnostics");
+        diagnostics.replaceChildren(...report.diagnostics.map((message) => {
+          const item = document.createElement("li");
+          item.textContent = message;
+          return item;
+        }));
+        diagnostics.hidden = !report.diagnostics.length;
+        status.textContent = report.macros.length
+          ? `${file.name} is ready.` : `No public macros found in ${file.name}.`;
+        busy(false);
+      } else {
+        $("log").textContent = [...report.log, report.value, ...report.notes].filter(Boolean).join("\n");
+        downloadUrl = URL.createObjectURL(new Blob([workbook], {
+          type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        }));
+        download.href = downloadUrl;
+        download.download = `${file.name.replace(/\.[^.]+$/, "")}-result.xlsx`;
+        results.hidden = false;
+        status.textContent = "Macro finished.";
+      }
+    };
+    active.onerror = () => failed("The runtime could not load. Reload the page to try again.");
+    timer = setTimeout(() => failed("The operation took too long and was stopped."), 15000);
+    status.textContent = procedure === undefined ? "Reading macros…" : "Running macro…";
+    busy(true);
+    active.postMessage({
+      file, name: file.name, macro: procedure,
+      arguments: lines("arguments"), answers: lines("answers"),
+    });
+  }
+
+  function open(input) {
+    stop(!cancel.hidden);
+    resetResult();
+    file = undefined;
+    macros.replaceChildren(new Option("Choose a file first", ""));
+    $("diagnostics").replaceChildren();
+    $("diagnostics").hidden = true;
+    busy(false);
+    if (!input) { status.textContent = ""; return; }
+    if (input.size > 64 * 1024 * 1024) {
+      status.textContent = "Choose a file under 64 MB.";
+      return;
+    }
+    file = input;
+    request();
+  }
+  source.addEventListener("change", () => open(source.files[0]));
+  $("sample").addEventListener("click", () => {
+    source.value = "";
+    open(new File([`Sub MakeReport()
+    Range("A1").Value = "Item"
+    Range("B1").Value = "Quantity"
+    Range("A2").Value = "Pencils"
+    Range("B2").Value = 4
+    Range("A3").Value = "Pens"
+    Range("B3").Value = 6
+    Range("B4").Formula = "=SUM(B2:B3)"
+    Debug.Print "Total: " & Range("B4").Value
+End Sub`], "sample.bas"));
+  });
+  $("runner").addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (cancel.hidden && file && macros.value) request(macros.value);
+  });
+  cancel.addEventListener("click", () => { stop(true); status.textContent = "Operation cancelled."; });
+</script>
+</html>

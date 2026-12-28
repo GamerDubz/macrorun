@@ -1,0 +1,17 @@
+{
+  "workbooks": [
+    {
+      "file": "ledger.xlsm",
+      "sha256": "7144ca4ee011f1ba62db65ca58be234550a5c1134913176306498fb386bdcfd3"
+    },
+    {
+      "file": "ledger-1904.xlsm",
+      "sha256": "602d21fe8815e548ecd7e863db74090103f0eb5df2b3813cefae87ee25ecf315"
+    }
+  ],
+  "macros": [
+    "LedgerScenarios.BuildSummary",
+    "LedgerScenarios.TransformRanges",
+    "LedgerScenarios.ManipulateSheet"
+  ]
+}

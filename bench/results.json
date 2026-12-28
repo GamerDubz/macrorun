@@ -1,0 +1,66 @@
+{
+ "machine": "AMD Ryzen 5 2600 Six-Core Processor, Windows_NT 10.0.26300, Node 24.22.1",
+ "runs": 9,
+ "bytes": {
+  "program": 3455488,
+  "wasm": 1446453
+ },
+ "cases": {
+  "ledger saved by Excel": {
+   "program_ms": [
+    37.08,
+    34.52,
+    37.73,
+    141.23,
+    39.81,
+    32.2,
+    48.47,
+    34.57,
+    37.09
+   ],
+   "wasm_ms": [
+    3.06,
+    2.6,
+    2.2,
+    2.21,
+    2.58,
+    2.62,
+    2.85,
+    1.9,
+    1.83
+   ],
+   "sha256": {
+    "program": "0cd4986ca88a20c32335fea83dad5bc9aedd57c2e63e93c6f07c5f5d8c06379e",
+    "wasm": "d11f302b9861f7714fb985b0cd76ccf13958806fc83541b8549e3a4151c5c0fb"
+   }
+  },
+  "statistics of 24,000 rows": {
+   "program_ms": [
+    145.33,
+    159.93,
+    148.97,
+    148.13,
+    152.43,
+    149.87,
+    146.27,
+    134.76,
+    262.58
+   ],
+   "wasm_ms": [
+    103.74,
+    105.27,
+    105.67,
+    110.1,
+    103.58,
+    101.05,
+    100.71,
+    102.55,
+    108.69
+   ],
+   "sha256": {
+    "program": "a95b63b9b66ddbbb4b7ce8da63e7633856d9dc3805f08ef73ce6bc5252f1fb18",
+    "wasm": "ef1b02df4cbeb5a79fc387f0fcbba35d98b77b19bf27a51355a16d414980b801"
+   }
+  }
+ }
+}
