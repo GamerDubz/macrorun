@@ -61,8 +61,8 @@ everything stays as it was.
 
 ## Install
 
-Download the program for Windows, Linux or macOS from the [releases](https://github.com/GamerDubz/macrorun/releases), unpack it and run it.
-Or install it from [crates.io](https://crates.io/crates/macrorun) with Rust 1.99 or newer:
+Download the program for Windows or Linux from the [releases](https://github.com/GamerDubz/macrorun/releases), unpack it and run it.
+Or install it, also on a Mac, from [crates.io](https://crates.io/crates/macrorun) with Rust 1.99 or newer:
 
 ```
 cargo install macrorun
